@@ -1388,6 +1388,26 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
             sample.candidates[i].model_score = sample.candidates[i].feasible && sample.candidates[i].shown
                                                ? scores(i) : std::numeric_limits<float>::quiet_NaN();
 
+        // DAgger: also record the operator's cursor while the model drives, so the
+        // operator's gap choice can be labelled offline (same fields as manual mode).
+        // Logging only: filled after the model has chosen, so it cannot affect control.
+        fillSampleCursor(sample, isCursorUsable());
+        if (hasCursorPos_)
+        {
+            const geometry_msgs::Point & rbtPos = rbtPoseInOdomFrame_.pose.position;
+            const float cursorBearing = std::atan2(cursorPosOdomFrame_.point.y - rbtPos.y,
+                                                   cursorPosOdomFrame_.point.x - rbtPos.x);
+            for (manual_gap_msgs::ManualGapCandidate & cMsg : sample.candidates)
+            {
+                if (!cMsg.feasible)
+                    continue;
+                const geometry_msgs::Point & t = cMsg.terminal_pose.position;
+                cMsg.cursor_dist = std::hypot(t.x - cursorPosOdomFrame_.point.x, t.y - cursorPosOdomFrame_.point.y);
+                const float terminalBearing = std::atan2(t.y - rbtPos.y, t.x - rbtPos.x);
+                cMsg.cursor_bearing_diff = normalize_theta(cursorBearing - terminalBearing);
+            }
+        }
+
         if (selectedIdx < 0)
         {
             ROS_WARN_STREAM_THROTTLE_NAMED(1.0, "Planner", "learned gap scorer: no usable choice among "
