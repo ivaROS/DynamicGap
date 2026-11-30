@@ -27,6 +27,8 @@ def main():
     parser.add_argument("--max-bearing-diff", type=float, default=d["max_bearing_diff"])
     parser.add_argument("--min-tie-margin", type=float, default=d["min_tie_margin"])
     parser.add_argument("--keep-collision-episodes", action="store_true")
+    parser.add_argument("--dagger", action="store_true",
+                        help="also label model-driven ticks (DAgger sessions) from the operator's cursor")
     parser.add_argument("--seed", default=d["seed"])
     args = parser.parse_args()
 
@@ -44,6 +46,7 @@ def main():
         "max_bearing_diff": args.max_bearing_diff,
         "min_tie_margin": args.min_tie_margin,
         "drop_collision_episodes": not args.keep_collision_episodes,
+        "dagger": args.dagger,
         "seed": args.seed,
     }, args.namespace, selection)
     for split, counts in summary["splits"].items():

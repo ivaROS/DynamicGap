@@ -25,6 +25,12 @@ DEFAULTS = {
     "min_tie_margin": 0.0,       # m, second-nearest minus nearest cursor distance
     "max_lag_error_s": 0.25,     # wall s, observation tick at most this much older than t - lag
     "drop_collision_episodes": True,
+    # DAgger: also label model-driven ticks (source MODEL) from the operator's cursor,
+    # with the planner's manual selection rule (ManualSelection.h). The cone and the
+    # switch ratio come from the session's params.yaml, else these defaults.
+    "dagger": False,
+    "max_bearing_deg": 60.0,     # man_gap_max_bearing_deg
+    "switch_ratio": 0.7,         # man_gap_switch_ratio
     "splits": {"train": 0.8, "val": 0.1, "test": 0.1},
     "seed": "il_gap_selection",
 }
@@ -47,11 +53,59 @@ def tie_margin(sample):
     return dists[1] - dists[0] if len(dists) > 1 else math.inf
 
 
-def passes_thresholds(sample, opts):
-    c = sample.candidates[sample.selected_idx]
+def passes_thresholds(sample, opts, label_idx):
+    c = sample.candidates[label_idx]
     return (c.cursor_dist <= opts["max_cursor_dist"]
             and abs(c.cursor_bearing_diff) <= opts["max_bearing_diff"]
             and tie_margin(sample) >= opts["min_tie_margin"])
+
+
+def operator_pick(tick, current, max_bearing_rad, switch_ratio):
+    """The gap the operator's cursor selects on a tick, by the planner's manual rule
+    (ManualSelection.h): feasible candidates whose terminal lies within max_bearing_rad
+    of the cursor's bearing (inCursorDirection), the nearest to the cursor
+    (nearestCandidate), kept on the current one unless the nearest is clearly nearer
+    (holdCurrentCandidate). current: index of the gap the operator was on, -1 if none.
+    cursor_dist / cursor_bearing_diff are the planner's own, so the rule sees what it saw."""
+    def selectable(c):
+        return c.feasible and not math.isnan(c.cursor_dist) and abs(c.cursor_bearing_diff) <= max_bearing_rad
+    ok = [i for i, c in enumerate(tick.candidates) if selectable(c)]
+    if not ok:
+        return -1
+    nearest = min(ok, key=lambda i: tick.candidates[i].cursor_dist)
+    if current < 0 or current not in ok or nearest == current:
+        return nearest
+    d = tick.candidates
+    return nearest if d[nearest].cursor_dist < switch_ratio * d[current].cursor_dist else current
+
+
+def is_dagger_tick(tick):
+    """A model-driven tick the operator was labelling (the cursor counterpart of
+    il_bags.is_usable_label)."""
+    return (tick.source == il_bags.SOURCE_MODEL and tick.cursor_live
+            and tick.status == il_bags.STATUS_PLANNED and not tick.in_reset_window)
+
+
+def dagger_labels(ticks, max_bearing_rad, switch_ratio):
+    """{index in ticks: operator's pick} for the DAgger ticks of one episode (ticks in
+    order). The operator's previous pick is the gap kept by the switch ratio, as the
+    planner keeps the followed gap; it is forgotten when a tick has no pick."""
+    labels, prev = {}, None
+    for i, tick in enumerate(ticks):
+        if not is_dagger_tick(tick):
+            prev = None
+            continue
+        current = -1
+        if prev is not None:
+            current = next((k for k, c in enumerate(tick.candidates)
+                            if c.feasible and il_bags.identity(c) == prev), -1)
+        pick = operator_pick(tick, current, max_bearing_rad, switch_ratio)
+        if pick < 0:
+            prev = None
+            continue
+        labels[i] = pick
+        prev = il_bags.identity(tick.candidates[pick])
+    return labels
 
 
 def observation_tick(ticks, index, lag_s):
@@ -176,13 +230,16 @@ def load_set(path):
     return selection
 
 
-def build_examples(session, samples, outcomes, opts, episodes=None):
+def build_examples(session, samples, outcomes, opts, episodes=None, params=None):
     """Examples of one session and the counts of what was dropped. With
     episodes (ids, or {id: (from_tick, to_tick)} as load_set gives) only those are used, and
     they are kept even if they collided; ticks before an episode's from_tick and label
     ticks after its to_tick are cut."""
     counts = {"usable": 0, "not_in_set": 0, "cut": 0, "threshold": 0, "collision_episode": 0, "no_obs_tick": 0,
-              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0}
+              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0, "dagger": 0}
+    params = params or {}
+    max_bearing_rad = math.radians(float(params.get("man_gap_max_bearing_deg", opts["max_bearing_deg"])))
+    switch_ratio = float(params.get("man_gap_switch_ratio", opts["switch_ratio"]))
     cuts = episodes if isinstance(episodes, dict) else {}
     by_episode = {}
     for s in samples:
@@ -192,8 +249,13 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
     examples, seen = [], set()
     for episode, ticks in sorted(by_episode.items()):
         collided = outcomes.get(episode, {}).get("collision", False)
+        dagger = dagger_labels(ticks, max_bearing_rad, switch_ratio) if opts["dagger"] else {}
         for i, tick in enumerate(ticks):
-            if not il_bags.is_usable_label(tick):
+            if il_bags.is_usable_label(tick):
+                label_idx, is_dagger = tick.selected_idx, False
+            elif i in dagger:
+                label_idx, is_dagger = dagger[i], True
+            else:
                 continue
             counts["usable"] += 1
             if episodes is not None and episode not in episodes:
@@ -204,7 +266,7 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
                     (to_tick is not None and tick.tick_seq > to_tick):
                 counts["cut"] += 1
                 continue
-            if not passes_thresholds(tick, opts):
+            if not passes_thresholds(tick, opts, label_idx):
                 counts["threshold"] += 1
                 continue
             if collided and opts["drop_collision_episodes"] and episodes is None:
@@ -226,10 +288,10 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
             if not is_valid_observation(obs):
                 counts["obs_invalid"] += 1
                 continue
-            target = il_bags.selected_identity(tick)
+            target = il_bags.identity(tick.candidates[label_idx]) if is_dagger else il_bags.selected_identity(tick)
             if j == i:
                 # no lag: the label is the recorded choice, also for a gap without identity
-                matches = [tick.selected_idx]
+                matches = [label_idx]
             else:
                 matches = [k for k, c in enumerate(obs.candidates)
                            if target is not None and c.feasible and il_bags.identity(c) == target]
@@ -247,8 +309,12 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
                 else previous_selection(ticks, j)
             ex = example(session, obs, tick, matches[0], followed)
             ex["collision_episode"] = collided
+            # DAgger: the model drove this tick; the label is the operator's cursor pick
+            ex["dagger"] = is_dagger
+            ex["model_pick"] = tick.selected_idx if is_dagger else None
             examples.append(ex)
             counts["kept"] += 1
+            counts["dagger"] += is_dagger
     return examples, counts
 
 
@@ -263,10 +329,10 @@ def build_dataset(session_dirs, out_dir, opts=None, namespace=None, selection=No
         for session_dir in session_dirs:
             session = os.path.basename(os.path.normpath(session_dir))
             samples = il_bags.load_samples(session_dir, namespace)
-            outcomes = il_bags.episode_outcomes(samples, il_bags.load_params(session_dir),
-                                                il_bags.load_episode_events(session_dir))
+            params = il_bags.load_params(session_dir)
+            outcomes = il_bags.episode_outcomes(samples, params, il_bags.load_episode_events(session_dir))
             episodes = None if selection is None else selection.get(session_dir, {})
-            examples, counts = build_examples(session, samples, outcomes, opts, episodes)
+            examples, counts = build_examples(session, samples, outcomes, opts, episodes, params)
             episodes_per_split = {}
             for ex in examples:
                 split = episode_split(session, ex["episode"], opts["splits"], opts["seed"])
