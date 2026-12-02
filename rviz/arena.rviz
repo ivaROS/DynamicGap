@@ -540,6 +540,14 @@ Visualization Manager:
                 {}
               Queue Size: 1000
               Value: true
+            - Class: rviz/MarkerArray
+              Enabled: true
+              Marker Topic: /rto/mppi_h_cost
+              Name: MPPI h cost (averaged traj)
+              Namespaces:
+                {}
+              Queue Size: 100
+              Value: true
           Enabled: true
           Name: Trajectories
         - Class: rviz/Group

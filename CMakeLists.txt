@@ -35,7 +35,14 @@ find_package(catkin REQUIRED COMPONENTS
 
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(Eigen3 REQUIRED)
-find_package(OsqpEigen REQUIRED)
+find_package(OsqpEigen QUIET)
+if(OsqpEigen_FOUND)
+  add_compile_definitions(DGAP_HAVE_OSQP_EIGEN)
+  set(DGAP_OSQP_LIBS OsqpEigen::OsqpEigen)
+else()
+  message(WARNING "OsqpEigen not found: building without the CBF QP solver (solveQpOsqp2D always fails, nominal command used)")
+  set(DGAP_OSQP_LIBS "")
+endif()
 
 ################################################
 ## Declare ROS dynamic reconfigure parameters ##
@@ -131,7 +138,7 @@ catkin_install_python(PROGRAMS
 target_link_libraries(${PROJECT_NAME}
 	${catkin_LIBRARIES}
 	${PYTHON_LIBRARIES}
-  OsqpEigen::OsqpEigen
+  ${DGAP_OSQP_LIBS}
   Eigen3::Eigen
 )
 

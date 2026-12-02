@@ -1,7 +1,9 @@
 #include <dynamic_gap/trajectory_tracking/TrajectoryController.h>
 #include <visualization_msgs/Marker.h>
 #include <dynamic_gap/utils/CbfLinConstraint.h>
+#ifdef DGAP_HAVE_OSQP_EIGEN
 #include <OsqpEigen/OsqpEigen.h>
+#endif
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <vector>
@@ -1375,6 +1377,12 @@ if (dbg_dpcbf_) {
                    double uy_max,
                    Eigen::Vector2d& u_sol)
 {
+#ifndef DGAP_HAVE_OSQP_EIGEN
+    // Built without OsqpEigen: report the QP as unsolved so callers use the nominal command.
+    (void)u_nom; (void)cbf_constraints; (void)ux_min; (void)ux_max; (void)uy_min; (void)uy_max; (void)u_sol;
+    ROS_WARN_STREAM_THROTTLE(5.0, "[CBF QP] dynamic_gap built without OsqpEigen; QP unavailable, using nominal command.");
+    return false;
+#else
     // Decision variable dimension
     constexpr int n = 2;
 
@@ -1467,6 +1475,7 @@ if (dbg_dpcbf_) {
 
     u_sol << sol(0), sol(1);
     return true;
+#endif
 }
 
     void TrajectoryController::clipRobotVelocity(float & velLinXFeedback, float & velLinYFeedback, float & velAngFeedback) 

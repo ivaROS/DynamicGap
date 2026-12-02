@@ -108,8 +108,15 @@ namespace dynamic_gap
     template<class TrajectoryType>
     static float addEndpointPoseCosts(TrajectoryEvaluator& evaluator, const DynamicGapConfig& cfg,
                                      const TrajectoryType& trajectory, const geometry_msgs::PoseArray& path,
-                                     bool leftDynamic, bool rightDynamic, std::vector<float>& costs)
+                                     bool leftDynamic, bool rightDynamic, std::vector<float>& costs,
+                                     std::vector<float>* hLeftOut = nullptr,
+                                     std::vector<float>* hRightOut = nullptr,
+                                     std::vector<float>* hCostOut = nullptr)
     {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        if (hLeftOut) hLeftOut->assign(path.poses.size(), nan);
+        if (hRightOut) hRightOut->assign(path.poses.size(), nan);
+        if (hCostOut) hCostOut->assign(path.poses.size(), 0.0f);
         const bool left = leftDynamic && trajectory.humanVelLeft.allFinite() &&
             trajectory.gapPosLeft.allFinite() && trajectory.robotVel.allFinite();
         const bool right = rightDynamic && trajectory.humanVelRight.allFinite() &&
@@ -132,17 +139,22 @@ namespace dynamic_gap
             if (left)
             {
                 const Eigen::Vector2f relative = trajectory.gapPosLeft + time * trajectory.humanVelLeft - position;
-                violation += std::max(0.0f, -evaluator.compute_h(trajectory.humanVelLeft, relative,
-                    i == 0 ? trajectory.robotVel : velocity));
+                const float h = evaluator.compute_h(trajectory.humanVelLeft, relative,
+                    i == 0 ? trajectory.robotVel : velocity);
+                if (hLeftOut) (*hLeftOut)[i] = h;
+                violation += std::max(0.0f, -h);
             }
             if (right)
             {
                 const Eigen::Vector2f relative = trajectory.gapPosRight + time * trajectory.humanVelRight - position;
-                violation += std::max(0.0f, -evaluator.compute_h(trajectory.humanVelRight, relative,
-                    i == 0 ? trajectory.robotVelRight : velocity));
+                const float h = evaluator.compute_h(trajectory.humanVelRight, relative,
+                    i == 0 ? trajectory.robotVelRight : velocity);
+                if (hRightOut) (*hRightOut)[i] = h;
+                violation += std::max(0.0f, -h);
             }
             const float penalty = cfg.traj.w_h * std::max(0.0f, violation - 0.05f);
             costs[i] += penalty;
+            if (hCostOut) (*hCostOut)[i] = penalty;
             sum += penalty;
             previous = position;
         }
@@ -552,8 +564,12 @@ namespace dynamic_gap
         ///////////////////// h related cost 
 
         dwa_traj.mean_h_cost = 0.0f;
+        dwa_traj.HLeft.clear();
+        dwa_traj.HRight.clear();
+        dwa_traj.HCosts.clear();
         if (cfg_->traj.use_h_cost)
-            dwa_traj.mean_h_cost = addEndpointPoseCosts(*this, *cfg_, dwa_traj, pose_array, leftGapPtIsDynamic, rightGapPtIsDynamic, posewiseCosts);
+            dwa_traj.mean_h_cost = addEndpointPoseCosts(*this, *cfg_, dwa_traj, pose_array, leftGapPtIsDynamic, rightGapPtIsDynamic, posewiseCosts,
+                                                        &dwa_traj.HLeft, &dwa_traj.HRight, &dwa_traj.HCosts);
 
             // Combine into a final cost
             totalTrajCost =

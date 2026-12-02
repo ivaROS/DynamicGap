@@ -3626,7 +3626,11 @@ geometry_msgs::Twist Planner::ctrlGeneration(Trajectory & localTrajectory, int &
             } else if (trajFlag == NONE) // OBSTACLE AVOIDANCE CONTROL  
             { 
                 ROS_INFO_STREAM_NAMED("Planner", "trajFlag is NONE, obstacle avoidance control chosen.");
-                if (cfg_.planning.holonomic)
+                if (!cfg_.ctrl.obstacle_avoidance_fallback)
+                {
+                    ROS_WARN_STREAM_THROTTLE_NAMED(1.0, "Controller", "obstacle avoidance fallback disabled, commanding zero velocity.");
+                    rawCmdVel = geometry_msgs::Twist();
+                } else if (cfg_.planning.holonomic)
                 {
                     rawCmdVel = trajController_->obstacleAvoidanceControlLaw();
                 } else
@@ -3639,7 +3643,11 @@ geometry_msgs::Twist Planner::ctrlGeneration(Trajectory & localTrajectory, int &
             {
                 ROS_WARN_STREAM_NAMED("Controller", "Available Execution Traj length: " << path.poses.size() << " == 0, obstacle avoidance control chosen.");
                 
-                if (cfg_.planning.holonomic)
+                if (!cfg_.ctrl.obstacle_avoidance_fallback)
+                {
+                    ROS_WARN_STREAM_THROTTLE_NAMED(1.0, "Controller", "obstacle avoidance fallback disabled, commanding zero velocity.");
+                    rawCmdVel = geometry_msgs::Twist();
+                } else if (cfg_.planning.holonomic)
                 {
                     rawCmdVel = trajController_->obstacleAvoidanceControlLaw();
                 } else

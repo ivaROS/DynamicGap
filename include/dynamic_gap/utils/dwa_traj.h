@@ -49,6 +49,12 @@ struct dwa_Trajectory
      std::vector<float> PathCosts; 
      std::vector<float> RelVelPoseCosts; //relative velocity cost applied to each pose 
      float TerminalPoseCost= 0.0f; 
+     // Per-pose h debug values (filled by dwa_evaluateTrajectory when use_h_cost is on).
+     // HLeft/HRight are raw barrier values (NaN when that gap side is not dynamic);
+     // HCosts is the weighted penalty added to PoseCosts at that pose.
+     std::vector<float> HLeft;
+     std::vector<float> HRight;
+     std::vector<float> HCosts;
 
     // --- Convert to ROS PoseArray for visualization ---
     geometry_msgs::PoseArray toPoseArray(const std::string& frame_id) const

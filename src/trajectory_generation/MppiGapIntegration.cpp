@@ -299,6 +299,9 @@ bool Planner::generateMppiGapTrajs(const std::vector<GapTube*>& gapTubes,
         {
             auto& optimized = result.trajectory;
             view.nominal = optimized.pose_array;
+            view.h_left = optimized.HLeft;
+            view.h_right = optimized.HRight;
+            view.h_cost = optimized.HCosts;
             Trajectory trajectory(optimized.pose_array, optimized.times);
             trajectory.setPathOdomFrame(gapTrajGenerator_->transformPath(optimized.pose_array, rbt2odom_));
             trajectory.v_cmd = optimized.v_cmd;

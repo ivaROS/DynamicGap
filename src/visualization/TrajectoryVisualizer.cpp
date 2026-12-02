@@ -1,3 +1,4 @@
+#include <std_msgs/String.h>
 
 #include <dynamic_gap/visualization/TrajectoryVisualizer.h>
 
@@ -121,6 +122,88 @@ namespace dynamic_gap
                         label_path = &sample;
                         break;
                     }
+            if (have_nominal && !gap.h_cost.empty() && gap.h_cost.size() == gap.nominal.poses.size())
+            {
+                // h debug for the averaged (nominal) trajectory only:
+                //  - a sphere per pose colored by min(hL, hR): red h<=0 (violated),
+                //    yellow ~1, green h>=2; grey when neither gap side is dynamic
+                //  - a pose index above each sphere
+                //  - one table (one row per pose) beside the robot
+                const float nan = std::numeric_limits<float>::quiet_NaN();
+                auto fmt = [](float v) {
+                    std::ostringstream o;
+                    if (std::isfinite(v)) o << std::fixed << std::setprecision(2) << v;
+                    else o << "  -  ";
+                    return o.str();
+                };
+                auto make = [&](const std::string& sub, int id, int type) {
+                    visualization_msgs::Marker m;
+                    m.header.frame_id = frame;
+                    m.header.stamp = stamp;
+                    m.ns = ns + sub;
+                    m.id = id;
+                    m.type = type;
+                    m.action = visualization_msgs::Marker::ADD;
+                    m.pose.orientation.w = 1.0;
+                    m.lifetime = ros::Duration(2.0);
+                    m.color.r = m.color.g = m.color.b = m.color.a = 1.0f;
+                    return m;
+                };
+
+                visualization_msgs::Marker spheres = make("/h", 0, visualization_msgs::Marker::SPHERE_LIST);
+                spheres.scale.x = spheres.scale.y = spheres.scale.z = 0.2;
+                std::ostringstream table;
+                table << "gap " << gap.gap_index << " h along averaged traj (w_h c)\n";
+
+                for (std::size_t t = 0; t < gap.nominal.poses.size(); ++t)
+                {
+                    const float hl = t < gap.h_left.size() ? gap.h_left[t] : nan;
+                    const float hr = t < gap.h_right.size() ? gap.h_right[t] : nan;
+                    float h = nan;
+                    if (std::isfinite(hl)) h = hl;
+                    if (std::isfinite(hr)) h = std::isfinite(h) ? std::min(h, hr) : hr;
+
+                    std_msgs::ColorRGBA pc;
+                    pc.a = 1.0f;
+                    if (!std::isfinite(h)) { pc.r = pc.g = pc.b = 0.6f; }
+                    else
+                    {
+                        const float a = std::min(1.0f, std::max(0.0f, h / 2.0f)); // 0 red .. 1 green
+                        pc.r = a < 0.5f ? 1.0f : 2.0f * (1.0f - a);
+                        pc.g = h <= 0.0f ? 0.0f : (a < 0.5f ? 2.0f * a : 1.0f);
+                        pc.b = 0.0f;
+                    }
+                    geometry_msgs::Point point = gap.nominal.poses[t].position;
+                    point.z += 0.3;
+                    spheres.points.push_back(point);
+                    spheres.colors.push_back(pc);
+
+                    visualization_msgs::Marker idx = make("/h_index", static_cast<int>(t),
+                                                          visualization_msgs::Marker::TEXT_VIEW_FACING);
+                    idx.pose.position = point;
+                    idx.pose.position.z += 0.4;
+                    idx.scale.z = 0.35;
+                    idx.color.r = idx.color.g = idx.color.b = 0.0f; // black: the empty map background is white
+                    idx.text = std::to_string(t);
+                    current_keys.emplace(idx.ns, idx.id);
+                    result.markers.push_back(std::move(idx));
+
+                    table << t << ": hL=" << fmt(hl) << "  hR=" << fmt(hr) << "  c=" << fmt(gap.h_cost[t]) << "\n";
+                }
+                current_keys.emplace(spheres.ns, spheres.id);
+                result.markers.push_back(std::move(spheres));
+
+                visualization_msgs::Marker tbl = make("/h_table", 0, visualization_msgs::Marker::TEXT_VIEW_FACING);
+                tbl.pose.position = gap.nominal.poses.front().position;
+                tbl.pose.position.y += 5.0 + 7.0 * std::max(0, gap.gap_index); // beside the robot, one column per gap
+                tbl.pose.position.z += 3.0;
+                tbl.scale.z = 0.4;
+                tbl.color.r = tbl.color.g = tbl.color.b = 0.0f; // black: the empty map background is white
+                tbl.text = table.str();
+                current_keys.emplace(tbl.ns, tbl.id);
+                result.markers.push_back(std::move(tbl));
+            }
+
             if (!label_path) continue;
 
             visualization_msgs::Marker label;
@@ -182,6 +265,8 @@ namespace dynamic_gap
         gapTrajectoriesPublisher = nh.advertise<visualization_msgs::MarkerArray>("candidate_trajectories", 10);
         gapTubeTrajectoriesPublisher = nh.advertise<visualization_msgs::MarkerArray>("candidate_tube_trajectories", 10);
         mppiTrajectoriesPublisher_ = nh.advertise<visualization_msgs::MarkerArray>("mppi_trajectories", 1);
+        mppiHCostPublisher_ = nh.advertise<visualization_msgs::MarkerArray>("mppi_h_cost", 1);
+        mppiHCostTextPublisher_ = nh.advertise<std_msgs::String>("mppi_h_cost_text", 1);
         ungapTrajectoriesPublisher = nh.advertise<visualization_msgs::MarkerArray>("candidate_ungap_trajectories", 10);
 
         // globalPlanSnippetPublisher = nh.advertise<geometry_msgs::PoseArray>("relevant_global_plan_snippet", 10);
@@ -193,9 +278,25 @@ namespace dynamic_gap
         std::size_t max_samples_per_gap,
         std::size_t point_stride)
     {
-        mppiTrajectoriesPublisher_.publish(buildMppiMarkers(
+        visualization_msgs::MarkerArray all = buildMppiMarkers(
             gaps, visionColors_, ros::Time::now(), mppiMarkerKeys_,
-            max_samples_per_gap, point_stride));
+            max_samples_per_gap, point_stride);
+        // h debug markers (namespaces ".../h", ".../h_index", ".../h_table") go on their own topic.
+        visualization_msgs::MarkerArray main, h;
+        std_msgs::String text;
+        for (auto& marker : all.markers)
+        {
+            const auto slash = marker.ns.rfind('/');
+            const bool isH = slash != std::string::npos && marker.ns.compare(slash + 1, 1, "h") == 0;
+            if (isH && marker.ns.compare(slash + 1, std::string::npos, "h_table") == 0 &&
+                marker.action == visualization_msgs::Marker::ADD)
+                text.data += marker.text + "\n";
+            (isH ? h : main).markers.push_back(std::move(marker));
+        }
+        mppiTrajectoriesPublisher_.publish(main);
+        mppiHCostPublisher_.publish(h);
+        if (!text.data.empty())
+            mppiHCostTextPublisher_.publish(text);
     }
 
     void TrajectoryVisualizer::drawCurrentTrajectory(const Trajectory & traj)

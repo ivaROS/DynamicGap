@@ -26,7 +26,9 @@
 #include <thread>
 #include <dynamic_gap/utils/CbfLinConstraint.h>
 // #include <chrono>
+#ifdef DGAP_HAVE_OSQP_EIGEN
 #include <OsqpEigen/OsqpEigen.h>
+#endif
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <vector>

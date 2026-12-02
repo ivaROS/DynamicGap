@@ -122,6 +122,7 @@ namespace dynamic_gap
                 bool mpc_ctrl = false; /**< Flag for enacting MPC control */
                 bool feedback_ctrl = true; /**< Flag for enacting feedback control */
                 int ctrl_ahead_pose = 2; /**< Number of poses ahead of closest pose in current trajectory to track */
+                bool obstacle_avoidance_fallback = true; /**< Use the reactive obstacle avoidance law when no trajectory is selected; false commands zero velocity instead */
             } ctrl;
 
             /**

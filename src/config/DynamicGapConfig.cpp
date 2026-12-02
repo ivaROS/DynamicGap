@@ -128,6 +128,8 @@ namespace dynamic_gap
             ROS_INFO_STREAM_NAMED("Parameters", "mpc_ctrl is: " << ctrl.mpc_ctrl);
             ROS_INFO_STREAM_NAMED("Parameters", "feedback_ctrl is: " << ctrl.feedback_ctrl);
             ros_throw_param_load(nh, "ctrl_ahead_pose", ctrl.ctrl_ahead_pose);
+            nh.param("obstacle_avoidance_fallback", ctrl.obstacle_avoidance_fallback, ctrl.obstacle_avoidance_fallback);
+            ROS_INFO_STREAM_NAMED("Parameters", "obstacle_avoidance_fallback is: " << ctrl.obstacle_avoidance_fallback);
 
             // Goal Param
             // nh.param("xy_goal_tolerance", goal.xy_global_goal_tolerance, goal.xy_global_goal_tolerance);

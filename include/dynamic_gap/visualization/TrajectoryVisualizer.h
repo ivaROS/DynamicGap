@@ -23,6 +23,8 @@ namespace dynamic_gap
         std::size_t total_samples = 0;
         std::size_t feasible_samples = 0;
         std::size_t progress_samples = 0;
+        // Per-pose h debug for the averaged (nominal) trajectory only.
+        std::vector<float> h_left, h_right, h_cost;
     };
 
     using MppiMarkerKeys = std::set<std::pair<std::string, int>>;
@@ -104,6 +106,8 @@ namespace dynamic_gap
             ros::Publisher gapTrajectoriesPublisher; /**< Publisher for gap trajectories */
             ros::Publisher gapTubeTrajectoriesPublisher; /**< Publisher for gap tube trajectories */
             ros::Publisher mppiTrajectoriesPublisher_;
+            ros::Publisher mppiHCostPublisher_;      /**< h debug markers for the averaged MPPI trajectory */
+            ros::Publisher mppiHCostTextPublisher_;  /**< same h table as plain text */
             MppiMarkerKeys mppiMarkerKeys_;
             ros::Publisher ungapTrajectoriesPublisher; /**< Publisher for un-gap trajectories */
             ros::Publisher trajPoseScoresPublisher; /**< Publisher for gap trajectory pose-wise scores */
