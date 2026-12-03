@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import yaml
 
@@ -119,8 +120,26 @@ def collect(cfg, n, dry):
            "tm_modules:=benchmark", "benchmark_suite:=" + cfg["suite"], "record_il:=true",
            "il_data_root:=" + path(cfg["data"], n), "il_operator:=" + cfg["operator"]]
     print("%s round %d, %s drives\n$ %s" % (cfg["mode"], n, prev, " ".join(cmd)), flush=True)
-    if not dry:
-        os.execvp(cmd[0], cmd)
+    if dry:
+        return
+    try:
+        subprocess.call(cmd)
+    except KeyboardInterrupt:
+        pass  # Ctrl+C stops the launch; the wait below still runs
+    # start_trials relaunches itself once as a separate process, so the launch
+    # above can return while the session is still being recorded: wait until no
+    # process with this round's il_data_root is left
+    tag = "il_data_root:=" + path(cfg["data"], n)
+    waited = False
+    while subprocess.call(["pgrep", "-f", tag], stdout=subprocess.DEVNULL) == 0:
+        if not waited:
+            print("waiting for the relaunched sim to finish (Ctrl+C in this terminal stops it)...", flush=True)
+            waited = True
+        try:
+            time.sleep(2)
+        except KeyboardInterrupt:
+            subprocess.call(["pkill", "-INT", "-f", tag])
+    print("collection of round %d finished" % n, flush=True)
 
 
 def train(cfg, n, dry, log):
