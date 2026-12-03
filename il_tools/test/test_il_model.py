@@ -198,6 +198,28 @@ class FeaturesTest(unittest.TestCase):
         self.assertEqual(il_model.decision_weights(exs, 2.0, 0.5), [1.0, 1.5, 3.0, 1.0])
 
 
+    def test_takeover_weight(self):
+        rng = random.Random(0)
+        exs = [example(rng, label=0), example(rng, label=0, episode=1)]
+        exs[1]["takeover"] = True
+        self.assertEqual(il_model.decision_weights(exs, 0.0, 0.0, 3.0), [1.0, 4.0])
+        self.assertEqual(il_model.decision_weights(exs, 0.0, 0.0), [1.0, 1.0])
+
+    def test_rejected_gap(self):
+        rng = random.Random(0)
+        ex = example(rng, n=4, label=0)
+        self.assertEqual(il_model.featurize(ex)["rejected"], -1)  # older datasets have none
+        ex["rejected"] = 2
+        self.assertEqual(il_model.featurize(ex)["rejected"], 2)
+        ex["rejected"] = 3  # infeasible: not a gap the model could have chosen
+        self.assertEqual(il_model.featurize(ex)["rejected"], -1)
+        ex["rejected"] = 0  # the operator's own gap
+        self.assertEqual(il_model.featurize(ex)["rejected"], -1)
+        ex["candidates"][1]["shown"] = False
+        ex["rejected"] = 2
+        self.assertEqual(il_model.options_only(ex)["rejected"], 1)  # follows the candidates kept
+
+
 class ScorerTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -205,6 +227,38 @@ class ScorerTest(unittest.TestCase):
         self.examples = [example(rng, n=rng.randint(2, 6), costs=True) for _ in range(64)]
         self.items, self.batch = batch_of(self.examples)
         self.norm = il_model.normalizer(self.items)
+
+    def test_pair_loss(self):
+        model = il_model.GapScorer(self.norm).eval()
+        base = il_model.loss(model, self.batch).item()
+        # no rejected gaps: the pairwise term adds nothing
+        self.assertAlmostEqual(il_model.loss(model, self.batch, pair_weight=2.0).item(), base, places=5)
+        rejected = self.batch["rejected"].clone()
+        for i, ex in enumerate(self.examples):
+            feas = [k for k, c in enumerate(ex["candidates"]) if c["feasible"] and k != ex["label"]]
+            rejected[i] = feas[0] if feas else -1
+        batch = dict(self.batch, rejected=rejected)
+        self.assertGreater(il_model.loss(model, batch, pair_weight=2.0).item(), base)
+
+    def test_pair_loss_ranks_operator_over_model(self):
+        torch.manual_seed(0)
+        model = il_model.GapScorer(self.norm)
+        rejected = self.batch["rejected"].clone()
+        for i, ex in enumerate(self.examples):
+            feas = [k for k, c in enumerate(ex["candidates"]) if c["feasible"] and k != ex["label"]]
+            rejected[i] = feas[0] if feas else -1
+        batch = dict(self.batch, rejected=rejected)
+        opt = torch.optim.Adam(model.parameters(), lr=0.01)
+        model.train()
+        for _ in range(200):
+            opt.zero_grad()
+            il_model.loss(model, batch, pair_weight=1.0).backward()
+            opt.step()
+        model.eval()
+        s = il_model.scores(model, batch)
+        rows = (rejected >= 0).nonzero(as_tuple=True)[0]
+        wins = (s[rows, batch["label"][rows]] > s[rows, rejected[rows]]).float().mean().item()
+        self.assertGreater(wins, 0.9)
 
     def test_masked_candidates_never_chosen(self):
         model = il_model.GapScorer(self.norm).eval()

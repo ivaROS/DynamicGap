@@ -179,10 +179,18 @@ def options_only(ex):
     keep = [i for i, c in enumerate(ex["candidates"]) if selectable(c) or i == ex["label"]]
     if len(keep) == len(ex["candidates"]):
         return ex
-    dg_pick = ex.get("dg_pick")
+    dg_pick, rejected = ex.get("dg_pick"), ex.get("rejected")
     return dict(ex, candidates=[ex["candidates"][i] for i in keep], label=keep.index(ex["label"]),
                 dg_pick=dg_pick if dg_pick is None or dg_pick < 0
-                else keep.index(dg_pick) if dg_pick in keep else -1)
+                else keep.index(dg_pick) if dg_pick in keep else -1,
+                rejected=rejected if rejected is None or rejected < 0
+                else keep.index(rejected) if rejected in keep else -1)
+
+
+def rejected_index(ex, mask):
+    """The model's rejected gap (il_dataset), -1 if none or not selectable."""
+    r = ex.get("rejected")
+    return r if r is not None and 0 <= r < len(mask) and mask[r] and r != ex["label"] else -1
 
 
 def featurize(ex):
@@ -203,6 +211,8 @@ def featurize(ex):
         "ctx": np.array([finite(x) for x in ex["robot_vel"] + ex["goal"] + ex["local_waypoint"]], dtype=np.float32),
         "mask": mask,
         "label": ex["label"],
+        # the model's rejected gap at a takeover (il_dataset), -1 if none or not selectable
+        "rejected": rejected_index(ex, mask),
     }
 
 
@@ -213,10 +223,11 @@ def gap_identity(c):
     return None if None in ids else il_bags.known_identity(*ids)
 
 
-def decision_weights(examples, switch_weight=1.0, disagree_weight=1.0):
+def decision_weights(examples, switch_weight=1.0, disagree_weight=1.0, takeover_weight=0.0):
     """Weight per example: 1, plus switch_weight where the operator's gap differs
     from their gap on the previous example of the episode, plus disagree_weight
-    where DynamicGap would have picked another gap. Consecutive ticks are near
+    where DynamicGap would have picked another gap, plus takeover_weight on HG-DAgger
+    takeover ticks (the operator correcting the model). Consecutive ticks are near
     duplicates; these ticks carry the decisions. Needs model ids and dg_pick,
     so older datasets get weight 1 throughout."""
     weights, prev = [], {}
@@ -231,6 +242,8 @@ def decision_weights(examples, switch_weight=1.0, disagree_weight=1.0):
             prev[key] = ident
         if ex.get("dg_pick") is not None and ex["dg_pick"] >= 0 and ex["dg_pick"] != ex["label"]:
             w += disagree_weight
+        if ex.get("takeover"):
+            w += takeover_weight
         weights.append(w)
     return weights
 
@@ -260,6 +273,7 @@ def collate(items, weights=None):
         "cand": cand, "dg": dg, "dg_avail": dg_avail, "mask": mask, "scene": scene, "scene_mask": scene_mask,
         "ctx": torch.from_numpy(np.stack([it["ctx"] for it in items])),
         "label": torch.tensor([it["label"] for it in items]),
+        "rejected": torch.tensor([it.get("rejected", -1) for it in items]),
         "weight": torch.ones(b) if weights is None else torch.tensor(weights, dtype=torch.float32),
     }
 
@@ -409,10 +423,20 @@ def scores(model, batch):
                  batch.get("scene"), batch.get("scene_mask"))
 
 
-def loss(model, batch):
-    """Weighted cross-entropy of the operator's gap over the tick's candidates."""
-    nll = F.cross_entropy(scores(model, batch), batch["label"], reduction="none")
-    return (nll * batch["weight"]).sum() / batch["weight"].sum()
+def loss(model, batch, pair_weight=0.0):
+    """Weighted cross-entropy of the operator's gap over the tick's candidates, plus
+    pair_weight * the mean pairwise loss -log sigmoid(s_operator - s_rejected) on the
+    examples with a rejected gap (HG-DAgger takeovers: the operator's gap over the
+    one the model was following)."""
+    s = scores(model, batch)
+    nll = F.cross_entropy(s, batch["label"], reduction="none")
+    total = (nll * batch["weight"]).sum() / batch["weight"].sum()
+    paired = batch["rejected"] >= 0
+    if pair_weight > 0 and paired.any():
+        rows = paired.nonzero(as_tuple=True)[0]
+        margin = s[rows, batch["label"][rows]] - s[rows, batch["rejected"][rows]]
+        total = total + pair_weight * F.softplus(-margin).mean()
+    return total
 
 
 def top1(model, batch):

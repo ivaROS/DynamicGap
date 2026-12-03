@@ -31,6 +31,9 @@ DEFAULTS = {
     "dagger": False,
     "max_bearing_deg": 60.0,     # man_gap_max_bearing_deg
     "switch_ratio": 0.7,         # man_gap_switch_ratio
+    # HG-DAgger: operator ticks this long after taking over are paired with the gap the
+    # model was following (ex["rejected"]), for il_train --pair-weight
+    "takeover_window_s": 0.5,
     "splits": {"train": 0.8, "val": 0.1, "test": 0.1},
     "seed": "il_gap_selection",
 }
@@ -106,6 +109,28 @@ def dagger_labels(ticks, max_bearing_rad, switch_ratio):
         labels[i] = pick
         prev = il_bags.identity(tick.candidates[pick])
     return labels
+
+
+def takeover_rejections(ticks, window_s):
+    """HG-DAgger: {index in ticks: identity of the gap the model was following} for the
+    operator's gap-cursor ticks within window_s (wall clock) of taking over from the
+    model, in one episode (ticks in order). Later in a takeover the model's choice is
+    unknown, so only the start of each takeover is paired."""
+    rejected, start, ident = {}, None, None
+    for i, tick in enumerate(ticks):
+        if tick.source == il_bags.SOURCE_MODEL:
+            start, ident = None, il_bags.selected_identity(tick) if tick.selected_idx >= 0 else None
+            continue
+        if tick.source != il_bags.SOURCE_GAP_CURSOR:
+            start, ident = None, None
+            continue
+        if start is None and ident is not None:
+            start = il_bags.stamp(tick.wall_stamp)
+        if start is not None and il_bags.stamp(tick.wall_stamp) - start <= window_s:
+            rejected[i] = ident
+        else:
+            ident = None
+    return rejected
 
 
 def observation_tick(ticks, index, lag_s):
@@ -236,7 +261,7 @@ def build_examples(session, samples, outcomes, opts, episodes=None, params=None)
     they are kept even if they collided; ticks before an episode's from_tick and label
     ticks after its to_tick are cut."""
     counts = {"usable": 0, "not_in_set": 0, "cut": 0, "threshold": 0, "collision_episode": 0, "no_obs_tick": 0,
-              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0, "dagger": 0}
+              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0, "dagger": 0, "paired": 0}
     params = params or {}
     max_bearing_rad = math.radians(float(params.get("man_gap_max_bearing_deg", opts["max_bearing_deg"])))
     switch_ratio = float(params.get("man_gap_switch_ratio", opts["switch_ratio"]))
@@ -246,10 +271,13 @@ def build_examples(session, samples, outcomes, opts, episodes=None, params=None)
         if s.episode_id >= 0:
             by_episode.setdefault(s.episode_id, []).append(s)
 
+    # HG-DAgger session: the model drove and the operator took over (gap-cursor ticks)
+    hg = any(s.source == il_bags.SOURCE_MODEL for s in samples)
     examples, seen = [], set()
     for episode, ticks in sorted(by_episode.items()):
         collided = outcomes.get(episode, {}).get("collision", False)
         dagger = dagger_labels(ticks, max_bearing_rad, switch_ratio) if opts["dagger"] else {}
+        rejections = takeover_rejections(ticks, opts["takeover_window_s"]) if hg else {}
         for i, tick in enumerate(ticks):
             if il_bags.is_usable_label(tick):
                 label_idx, is_dagger = tick.selected_idx, False
@@ -312,6 +340,15 @@ def build_examples(session, samples, outcomes, opts, episodes=None, params=None)
             # DAgger: the model drove this tick; the label is the operator's cursor pick
             ex["dagger"] = is_dagger
             ex["model_pick"] = tick.selected_idx if is_dagger else None
+            # HG-DAgger: the operator's correction of the model; at the start of a takeover,
+            # the gap the model was following is the rejected one (index in this example)
+            ex["takeover"] = hg and not is_dagger
+            rejected = rejections.get(i) if not is_dagger else (
+                il_bags.identity(tick.candidates[tick.selected_idx]) if tick.selected_idx >= 0 else None)
+            r = next((k for k, c in enumerate(obs.candidates)
+                      if rejected is not None and c.feasible and il_bags.identity(c) == rejected), -1)
+            ex["rejected"] = r if r != matches[0] else -1
+            counts["paired"] += ex["rejected"] >= 0
             examples.append(ex)
             counts["kept"] += 1
             counts["dagger"] += is_dagger
