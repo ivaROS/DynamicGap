@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Run one DAgger round: collect with the previous round's model driving, then
-check, upload, build, train and evaluate. Every step logs to ~/il_data/logs.
+"""Run one DAgger or HG-DAgger round: collect with the previous round's model
+driving, then check, upload, build, train and evaluate. Every step logs to
+~/il_data/logs.
 
 Usage: il_dagger_round CONFIG {collect,train,eval} N [--dry-run]
-  collect  the round N-1 model drives (round 1: base_model), the operator labels with the cursor
+  collect  the round N-1 model drives (round 1: base_model). mode dagger: the operator
+           labels with the cursor throughout. mode hg: the operator takes over by
+           switching the gap selection tool on, and hands back by switching it off
   train    check round N, move stray launch folders to ~/il_data/_to_delete, upload,
-           build (base sessions + DAgger rounds 1..N, --dagger) and train
+           build (base sessions + rounds 1..N; mode dagger: --dagger, mode hg: takeover
+           ticks only) and train
   eval     evaluate the round N model on eval_suite
 
 CONFIG is a YAML file (see dagger_configs/). Path templates take {n}, the round.
@@ -27,6 +31,7 @@ DEFAULTS = {
     "build_args": ["--keep-collision-episodes"],
     "train_args": ["--seed", "0"],
     "drive": None,
+    "mode": "dagger",
 }
 
 
@@ -52,6 +57,8 @@ def load_config(fname):
     for k in ("base_model", "base_sessions", "suite", "eval_suite"):
         if k not in cfg:
             sys.exit("config is missing " + k)
+    if cfg["mode"] not in ("dagger", "hg"):
+        sys.exit("mode must be dagger or hg")
     return cfg
 
 
@@ -95,18 +102,23 @@ def check_session(log, d):
                 filled += any(c.feasible and not math.isnan(c.cursor_dist) for c in m.candidates)
     with open(os.path.join(d, "episodes.csv")) as f:
         episodes = sum(1 for line in f if line.startswith("reset"))
-    log.say("%s: sources %s, model ticks with cursor_live %d, with cursor_dist %d, episodes %d"
-            % (os.path.basename(d), counts, live, filled, episodes))
+    model, cursor = counts.get(3, 0), counts.get(1, 0)
+    rate = cursor / float(cursor + model) if cursor + model else 0.0
+    log.say("%s: sources %s, model ticks with cursor_live %d, with cursor_dist %d, "
+            "operator share %.3f, episodes %d"
+            % (os.path.basename(d), counts, live, filled, rate, episodes))
 
 
 def collect(cfg, n, dry):
     prev = cfg["base_model"] if n == 1 else path(cfg["model"], n - 1)
-    cmd = ["roslaunch", "arena_bringup", "start_trials.launch", "man_gap:=false",
+    # man_gap and learned_gap_scorer both on: HG-DAgger (Planner.cpp)
+    man_gap = "true" if cfg["mode"] == "hg" else "false"
+    cmd = ["roslaunch", "arena_bringup", "start_trials.launch", "man_gap:=" + man_gap,
            "learned_gap_scorer:=true",
            "learned_gap_scorer_path:=" + os.path.join(model_dir(prev), "gap_scorer.json"),
            "tm_modules:=benchmark", "benchmark_suite:=" + cfg["suite"], "record_il:=true",
            "il_data_root:=" + path(cfg["data"], n), "il_operator:=" + cfg["operator"]]
-    print("round %d, %s drives\n$ %s" % (n, prev, " ".join(cmd)), flush=True)
+    print("%s round %d, %s drives\n$ %s" % (cfg["mode"], n, prev, " ".join(cmd)), flush=True)
     if not dry:
         os.execvp(cmd[0], cmd)
 
@@ -131,7 +143,8 @@ def train(cfg, n, dry, log):
     sess = [path(s) for s in cfg["base_sessions"]]
     for i in range(1, n + 1):
         sess += sessions(cfg, i)
-    log.run(["il_build_dataset", "--dagger"] + cfg["build_args"]
+    dagger = ["--dagger"] if cfg["mode"] == "dagger" else []
+    log.run(["il_build_dataset"] + dagger + cfg["build_args"]
             + ["--out", path(cfg["dataset"], n)] + sess)
     log.run(["il_train", "--data", path(cfg["dataset"], n), "--out", path(cfg["model"], n)]
             + cfg["train_args"])

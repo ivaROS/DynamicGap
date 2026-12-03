@@ -160,8 +160,13 @@ namespace dynamic_gap
             const std::string scorerPath = ros::param::param("/learned_gap_scorer_path", std::string(""));
             if (manualSelectionMode_)
             {
-                ROS_WARN_STREAM_NAMED("Planner", "/learned_gap_scorer and /man_gap both set: the scorer selects, manual gap selection off");
+                // HG-DAgger: the scorer drives; the operator takes over while the gap
+                // selection tool is on (selectManualTrajectory), and hands back by
+                // switching it off. Takeover ticks are recorded as gap-cursor samples.
+                hgDaggerMode_ = true;
                 manualSelectionMode_ = false;
+                ROS_INFO_STREAM_NAMED("Planner", "/learned_gap_scorer and /man_gap both set: HG-DAgger, the scorer drives "
+                                      "and the gap selection tool takes over while it is on");
             }
             if (scorerPath.empty())
                 learnedGapScorerError_ = "/learned_gap_scorer_path not set";
@@ -901,6 +906,14 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
     {
         // caller holds manualSelectionMutex_
         return hasCursorPos_ && hasCursorMsg_ && isCursorHeld(lastCursorMsg_.tool_active);
+    }
+
+    bool Planner::hgTakeover()
+    {
+        boost::mutex::scoped_lock lock(manualSelectionMutex_);
+        // the tool publishes every 0.1 s: an older message means RViz stopped,
+        // and control goes back to the scorer
+        return isCursorUsable() && (ros::WallTime::now() - cursorRxWall_).toSec() < 0.5;
     }
 
     void Planner::trajCreationPointCB(const geometry_msgs::PointStamped::ConstPtr& msg) {
@@ -2834,8 +2847,29 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
                 publishManualCandidateMarkers(selectedIdx);
             }
         }
+        else if (hgDaggerMode_ && hgTakeover())
+        {
+            // HG-DAgger, operator in control: exactly manual mode's selection,
+            // continuing from the gap the scorer was following
+            int selectedIdx = selectManualTrajectory(trajFlag, gapTubes, gapTrajs,
+                                                     gapTrajPoseCosts, gapTrajTerminalPoseCosts,
+                                                     sample, chosenTraj);
+            {
+                boost::mutex::scoped_lock lock(manualSelectionMutex_);
+                publishManualCandidateMarkers(selectedIdx);
+                hgOperatorDrove_ = true;
+            }
+        }
         else if (learnedSelectionMode_)
         {
+            if (hgOperatorDrove_)
+            {
+                // HG-DAgger hand-back: clear the operator's candidate numbers
+                boost::mutex::scoped_lock lock(manualSelectionMutex_);
+                currentManualCandidates_.clear();
+                publishManualCandidateMarkers(-1);
+                hgOperatorDrove_ = false;
+            }
             // the learned scorer replaces DynamicGap's pick and trajectory
             // comparison; without a usable choice the robot holds still
             selectLearnedTrajectory(trajFlag, gapTubes, gapTrajs,

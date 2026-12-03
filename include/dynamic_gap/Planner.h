@@ -198,6 +198,8 @@ namespace dynamic_gap
             bool manualSelectionMode_ = false;
 
             bool learnedSelectionMode_ = false; /**< /learned_gap_scorer: the learned scorer selects the gap */
+            bool hgDaggerMode_ = false; /**< /learned_gap_scorer and /man_gap: the scorer drives, the operator takes over with the tool on */
+            bool hgOperatorDrove_ = false; /**< HG-DAgger: the operator selected on the last tick */
             LearnedGapScorer learnedGapScorer_;
             std::string learnedGapScorerError_; /**< why the scorer did not load */
             bool sampleObservationFilled_ = false; /**< this tick's sample already has its robot state */
@@ -231,6 +233,12 @@ namespace dynamic_gap
             * received, the tool is active and still publishing
             */
             bool isCursorUsable();
+
+            /**
+            * \brief HG-DAgger: whether the operator has control this tick (the gap
+            * selection tool is on and its cursor message is recent)
+            */
+            bool hgTakeover();
 
             void trajCreationPointCB(const geometry_msgs::PointStamped::ConstPtr& msg);
 

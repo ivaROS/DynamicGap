@@ -1,0 +1,19 @@
+# HG-DAgger from Ewan's s5_v1_nodg_seed0, on the scenarios it was trained on.
+name: ewan_nodg_hg
+base_model: s5_v1_nodg_seed0
+base_sessions:            # the sessions of ~/il_data/datasets/s5_v1_2026-11-19
+  - ~/il_data/il_gap_selection/dgap_26-11-11_18-15-00_il_small_cs1_reopening
+  - ~/il_data/il_gap_selection/dgap_26-11-11_20-48-01_il_small_cs5_redirecting
+  - ~/il_data/il_gap_selection/dgap_26-11-11_21-11-59_il_small_sg6_35ped_static
+  - ~/il_data/il_gap_selection/dgap_26-11-11_21-58-50_il_small_v6_50ped_bottom_left
+suite: il_aditya_ewan_dagger.yaml        # cs1 x2, cs5 x2, sg6 x3, v6 x3 on gru_learn
+eval_suite: il_eval_heldout_v2.yaml
+operator: aditya_mahesh
+drive: aditya_mahesh/hg_dagger_ewan
+mode: hg
+build_args: [--keep-collision-episodes]
+train_args: [--groups, "edges,gvel,robot_vel,goal,waypoint", --seed, "0"]   # s5_v1_nodg's config
+data: ~/il_data/hg_dagger_ewan_r{n}
+dataset: ~/il_data/datasets/aditya_ewan_hg_dagger_r{n}
+model: ~/il_data/models/aditya_ewan_hg_dagger_r{n}_seed0
+eval: ~/il_data/evals/aditya_ewan_nodg_hg_dagger_r{n}
