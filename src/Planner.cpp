@@ -682,6 +682,10 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
         std::map<std::string, geometry_msgs::Pose> currentTrueAgentPoses;
         std::map<std::string, geometry_msgs::Vector3Stamped> currentTrueAgentVels;
 
+        // a failed transform (e.g. right after a reset teleports the robot) skips this
+        // snapshot instead of throwing out of the callback (Nick's fix)
+        try
+        {
         for (int i = 0; i < pedOdomMsg->agent_states.size(); i++)
         {
             pedsim_msgs::AgentState agentIState = pedOdomMsg->agent_states[i];
@@ -717,6 +721,12 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
 
             currentTrueAgentVels[agentIState.id] = agentVelRobotFrame;
         
+        }
+        }
+        catch (const tf2::TransformException & exception)
+        {
+            ROS_WARN_STREAM_THROTTLE_NAMED(1.0, "Planner", "cannot transform the agent snapshot: " << exception.what());
+            return;
         }
 
         {
