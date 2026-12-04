@@ -34,6 +34,11 @@ DEFAULTS = {
     # HG-DAgger: operator ticks this long after taking over are paired with the gap the
     # model was following (ex["rejected"]), for il_train --pair-weight
     "takeover_window_s": 0.5,
+    # HG-DAgger: leave out takeover ticks where the operator had no real way to avoid a
+    # collision: fewer than two selectable gaps, or DynamicGap's cost is infinite (the
+    # trajectory hits something) for every selectable gap. Such labels pick the least bad
+    # option and teach nothing; the mistake was earlier.
+    "drop_hopeless_takeovers": False,
     "splits": {"train": 0.8, "val": 0.1, "test": 0.1},
     "seed": "il_gap_selection",
 }
@@ -131,6 +136,15 @@ def takeover_rejections(ticks, window_s):
         else:
             ident = None
     return rejected
+
+
+def is_hopeless(ex):
+    """No way to avoid a collision at this tick (see drop_hopeless_takeovers)."""
+    options = [c for c in ex["candidates"] if c["feasible"] and c.get("shown", True)]
+    if len(options) < 2:
+        return True
+    costs = [c.get("dg_cost") for c in options]
+    return all(k is not None and math.isinf(k) for k in costs)
 
 
 def observation_tick(ticks, index, lag_s):
@@ -261,7 +275,8 @@ def build_examples(session, samples, outcomes, opts, episodes=None, params=None)
     they are kept even if they collided; ticks before an episode's from_tick and label
     ticks after its to_tick are cut."""
     counts = {"usable": 0, "not_in_set": 0, "cut": 0, "threshold": 0, "collision_episode": 0, "no_obs_tick": 0,
-              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0, "dagger": 0, "paired": 0}
+              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0, "dagger": 0, "paired": 0,
+              "hopeless": 0}
     params = params or {}
     max_bearing_rad = math.radians(float(params.get("man_gap_max_bearing_deg", opts["max_bearing_deg"])))
     switch_ratio = float(params.get("man_gap_switch_ratio", opts["switch_ratio"]))
@@ -348,6 +363,9 @@ def build_examples(session, samples, outcomes, opts, episodes=None, params=None)
             r = next((k for k, c in enumerate(obs.candidates)
                       if rejected is not None and c.feasible and il_bags.identity(c) == rejected), -1)
             ex["rejected"] = r if r != matches[0] else -1
+            if opts["drop_hopeless_takeovers"] and ex["takeover"] and is_hopeless(ex):
+                counts["hopeless"] += 1
+                continue
             counts["paired"] += ex["rejected"] >= 0
             examples.append(ex)
             counts["kept"] += 1

@@ -62,5 +62,27 @@ class TakeoverRejectionsTest(unittest.TestCase):
         self.assertEqual(il_dataset.takeover_rejections(ticks, 0.5), {})
 
 
+def ex_with(*costs, shown=True):
+    """An example whose candidates have these DynamicGap costs (None: no gap there)."""
+    return {"candidates": [{"feasible": k is not None, "shown": shown, "dg_cost": k} for k in costs]}
+
+
+class HopelessTest(unittest.TestCase):
+    INF = float("inf")
+
+    def test_one_gap_is_no_choice(self):
+        self.assertTrue(il_dataset.is_hopeless(ex_with(1.0, None)))
+
+    def test_every_gap_collides(self):
+        self.assertTrue(il_dataset.is_hopeless(ex_with(self.INF, self.INF, None)))
+
+    def test_one_safe_gap_is_a_choice(self):
+        self.assertFalse(il_dataset.is_hopeless(ex_with(self.INF, 2.0)))
+
+    def test_costs_unknown_are_not_hopeless(self):
+        self.assertFalse(il_dataset.is_hopeless(ex_with(None, None) | {"candidates": [
+            {"feasible": True, "shown": True, "dg_cost": None}, {"feasible": True, "shown": True}]}))
+
+
 if __name__ == "__main__":
     unittest.main()
