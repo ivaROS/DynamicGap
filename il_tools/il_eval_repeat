@@ -98,7 +98,8 @@ def main():
         a.name, chunks, a.chunk, a.stage, suite, a.port, a.model))
     for k in range(1, chunks + 1):
         cdir = os.path.join(out, "chunk{:02d}".format(k))
-        if glob.glob(os.path.join(cdir, "*", "metrics.csv")):
+        # done before, also as a retry of an interrupted attempt (chunkNN_retry*)
+        if glob.glob(os.path.join(cdir + "*", "*", "metrics.csv")):
             say("chunk {} done before, skipped".format(k))
             continue
         if os.path.exists(cdir) and os.listdir(cdir):
