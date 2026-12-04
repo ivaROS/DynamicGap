@@ -12,6 +12,12 @@ Usage: il_eval_repeat NAME MODEL [--stage il_eval_sg11_50ped] [--episodes 300] [
   --stage   a stage of --from-suite to repeat (its scenario, map and timeout)
   --port    ROS master port; give two runs different ports to run them in parallel
   --totals-only  recompute OUT/totals.json from the chunks run so far (no sim)
+  --clips-only   cut the collision clips of the chunks run so far (no sim)
+  --no-clips     do not cut collision clips after each chunk
+Collision clips: for every contact (start of a run of STATUS_COLLIDING ticks) the
+--clip-before s before it to --clip-after s after it, cut from the chunk's screen
+recording into OUT/chunkNN/NAME/collision_clips/epNN_<time>s.mp4. Contacts closer
+together than one clip share the first one's clip.
   --upload  rclone destination for the small files only (metrics, run.yaml, logs, totals);
             videos and bags stay local. Nothing is uploaded by default.
 Logs: OUT/repeat.log (this script) and each chunk's launch.log.
@@ -72,6 +78,47 @@ def totals(out):
     return out_
 
 
+def collision_clips(model_dir, before, after):
+    """Cut a clip around every contact of one chunk's run; returns (contacts, clips written)."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import il_bags  # rosbag: only needed here
+    run_path = os.path.join(model_dir, "run.yaml")
+    if not os.path.exists(run_path):
+        return 0, 0
+    run = yaml.safe_load(open(run_path)) or {}
+    screen, session, rec_start = run.get("screen"), run.get("session"), run.get("screen_start_wall")
+    if not (screen and session and rec_start and os.path.exists(screen) and os.path.isdir(session)):
+        return 0, 0
+    out_dir = os.path.join(model_dir, "collision_clips")
+    os.makedirs(out_dir, exist_ok=True)
+    contacts, written, last_clip_end = 0, 0, -1e9
+    previous = {}
+    for s in il_bags.load_samples(session, None):
+        colliding = s.status == il_bags.STATUS_COLLIDING and not s.in_reset_window
+        onset = colliding and not previous.get(s.episode_id, False)
+        previous[s.episode_id] = colliding
+        if not onset:
+            continue
+        contacts += 1
+        t = il_bags.stamp(s.wall_stamp) - rec_start
+        if t - before < last_clip_end:
+            continue  # inside the previous clip already
+        begin = max(t - before, 0.0)
+        last_clip_end = t + after
+        path = os.path.join(out_dir, "ep{:02d}_{:06.1f}s.mp4".format(s.episode_id, t))
+        if os.path.exists(path):
+            continue
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "{:.2f}".format(begin), "-i", screen,
+                        "-t", "{:.2f}".format(t + after - begin), "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "26", "-pix_fmt", "yuv420p", path], check=False)
+        written += os.path.exists(path)
+    return contacts, written
+
+
+def model_dirs(out):
+    return sorted(os.path.dirname(p) for p in glob.glob(os.path.join(out, "chunk*", "*", "run.yaml")))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name")
@@ -84,6 +131,10 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--upload", default=None)
     ap.add_argument("--totals-only", action="store_true", help="only recompute OUT/totals.json from the chunks run")
+    ap.add_argument("--clips-only", action="store_true", help="only cut collision clips of the chunks run")
+    ap.add_argument("--no-clips", action="store_true", help="no collision clips after each chunk")
+    ap.add_argument("--clip-before", type=float, default=5.0, help="seconds of video before a contact")
+    ap.add_argument("--clip-after", type=float, default=1.0, help="seconds of video after a contact")
     a = ap.parse_args()
     out = os.path.expanduser(a.out or "~/il_data/evals/repeat_{}_{}".format(a.stage.replace("il_eval_", ""), a.name))
     os.makedirs(out, exist_ok=True)
@@ -92,6 +143,11 @@ def main():
         with open(os.path.join(out, "totals.json"), "w") as f:
             json.dump(t, f, indent=2)
         print(json.dumps(t, indent=2))
+        return
+    if a.clips_only:
+        for d in model_dirs(out):
+            c, w = collision_clips(d, a.clip_before, a.clip_after)
+            print("{}: {} contacts, {} new clips".format(os.path.relpath(d, out), c, w), flush=True)
         return
     suite = chunk_suite(a.stage, a.chunk, a.from_suite)
     env = dict(os.environ, ROS_MASTER_URI="http://localhost:{}".format(a.port))
@@ -119,6 +175,11 @@ def main():
         say("chunk {}/{} starting".format(k, chunks))
         code = subprocess.call(["il_eval_model", "--model", "{}={}".format(a.name, a.model), "--suite", suite,
                                 "--out", cdir], env=env, stdout=log, stderr=subprocess.STDOUT)
+        if not a.no_clips:
+            for d in model_dirs(out):
+                if d.startswith(cdir):
+                    c, w = collision_clips(d, a.clip_before, a.clip_after)
+                    say("chunk {} collision clips: {} contacts, {} clips".format(k, c, w))
         t = totals(out)
         say("chunk {}/{} exit {} | so far: {}".format(k, chunks, code, json.dumps(t)))
     t = totals(out)
