@@ -11,6 +11,7 @@ Usage: il_eval_repeat NAME MODEL [--stage il_eval_sg11_50ped] [--episodes 300] [
   MODEL     il_train run folder (or its gap_scorer.json)
   --stage   a stage of --from-suite to repeat (its scenario, map and timeout)
   --port    ROS master port; give two runs different ports to run them in parallel
+  --totals-only  recompute OUT/totals.json from the chunks run so far (no sim)
   --upload  rclone destination for the small files only (metrics, run.yaml, logs, totals);
             videos and bags stay local. Nothing is uploaded by default.
 Logs: OUT/repeat.log (this script) and each chunk's launch.log.
@@ -51,10 +52,13 @@ def totals(out):
     rows = []
     for f in sorted(glob.glob(os.path.join(out, "chunk*", "*", "metrics.csv"))):
         rows += list(csv.DictReader(open(f)))
-    valid = [r for r in rows if r["valid"] == "True"]
+    # ABORTED: the chunk's run ended (time limit) during the episode, which says nothing
+    # about the model, so it is left out like an invalid episode
+    aborted = [r for r in rows if r["valid"] == "True" and r["result"] == "ABORTED"]
+    valid = [r for r in rows if r["valid"] == "True" and r["result"] != "ABORTED"]
     n = len(valid)
     t = [float(r["time_to_goal_s"]) for r in valid if r["time_to_goal_s"]]
-    out_ = {"episodes_run": len(rows), "valid_episodes": n}
+    out_ = {"episodes_run": len(rows), "valid_episodes": n, "aborted_episodes": len(aborted)}
     if n:
         out_.update({
             "collision_episodes": sum(r["collision"] == "True" for r in valid),
@@ -79,9 +83,16 @@ def main():
     ap.add_argument("--port", type=int, default=11312)
     ap.add_argument("--out", default=None)
     ap.add_argument("--upload", default=None)
+    ap.add_argument("--totals-only", action="store_true", help="only recompute OUT/totals.json from the chunks run")
     a = ap.parse_args()
     out = os.path.expanduser(a.out or "~/il_data/evals/repeat_{}_{}".format(a.stage.replace("il_eval_", ""), a.name))
     os.makedirs(out, exist_ok=True)
+    if a.totals_only:
+        t = totals(out)
+        with open(os.path.join(out, "totals.json"), "w") as f:
+            json.dump(t, f, indent=2)
+        print(json.dumps(t, indent=2))
+        return
     suite = chunk_suite(a.stage, a.chunk, a.from_suite)
     env = dict(os.environ, ROS_MASTER_URI="http://localhost:{}".format(a.port))
     env.pop("IL_DRIVE_REMOTE", None)  # no automatic upload (videos stay local)
