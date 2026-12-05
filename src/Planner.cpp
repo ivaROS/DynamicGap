@@ -160,8 +160,13 @@ namespace dynamic_gap
             const std::string scorerPath = ros::param::param("/learned_gap_scorer_path", std::string(""));
             if (manualSelectionMode_)
             {
-                ROS_WARN_STREAM_NAMED("Planner", "/learned_gap_scorer and /man_gap both set: the scorer selects, manual gap selection off");
+                // HG-DAgger: the scorer drives; the operator takes over while the gap
+                // selection tool is on (selectManualTrajectory), and hands back by
+                // switching it off. Takeover ticks are recorded as gap-cursor samples.
+                hgDaggerMode_ = true;
                 manualSelectionMode_ = false;
+                ROS_INFO_STREAM_NAMED("Planner", "/learned_gap_scorer and /man_gap both set: HG-DAgger, the scorer drives "
+                                      "and the gap selection tool takes over while it is on");
             }
             if (scorerPath.empty())
                 learnedGapScorerError_ = "/learned_gap_scorer_path not set";
@@ -451,8 +456,9 @@ namespace dynamic_gap
             geometry_msgs::PoseStamped globalPathLocalWaypointOdomFrame = globalPlanManager_->getGlobalPathLocalWaypointOdomFrame(rbt2odom_);
             goalVisualizer_->drawGlobalPathLocalWaypoint(globalPathLocalWaypointOdomFrame);
             goalVisualizer_->drawGlobalGoal(globalGoalOdomFrame_);
-            // manual mode: shows the operator where to head
-            if (manualSelectionMode_)
+            // manual and learned mode: shows the operator where to head
+            // (learned mode: the operator labels the model's states for DAgger)
+            if (externalSelectionMode())
                 goalVisualizer_->drawGoalArrow(rbtPoseInOdomFrame_, globalGoalOdomFrame_);
             trajEvaluator_->transformGlobalPathLocalWaypointToRbtFrame(globalPathLocalWaypointOdomFrame, odom2rbt_);
             
@@ -676,6 +682,10 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
         std::map<std::string, geometry_msgs::Pose> currentTrueAgentPoses;
         std::map<std::string, geometry_msgs::Vector3Stamped> currentTrueAgentVels;
 
+        // a failed transform (e.g. right after a reset teleports the robot) skips this
+        // snapshot instead of throwing out of the callback (Nick's fix)
+        try
+        {
         for (int i = 0; i < pedOdomMsg->agent_states.size(); i++)
         {
             pedsim_msgs::AgentState agentIState = pedOdomMsg->agent_states[i];
@@ -711,6 +721,12 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
 
             currentTrueAgentVels[agentIState.id] = agentVelRobotFrame;
         
+        }
+        }
+        catch (const tf2::TransformException & exception)
+        {
+            ROS_WARN_STREAM_THROTTLE_NAMED(1.0, "Planner", "cannot transform the agent snapshot: " << exception.what());
+            return;
         }
 
         {
@@ -900,6 +916,14 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
     {
         // caller holds manualSelectionMutex_
         return hasCursorPos_ && hasCursorMsg_ && isCursorHeld(lastCursorMsg_.tool_active);
+    }
+
+    bool Planner::hgTakeover()
+    {
+        boost::mutex::scoped_lock lock(manualSelectionMutex_);
+        // the tool publishes every 0.1 s: an older message means RViz stopped,
+        // and control goes back to the scorer
+        return isCursorUsable() && (ros::WallTime::now() - cursorRxWall_).toSec() < 0.5;
     }
 
     void Planner::trajCreationPointCB(const geometry_msgs::PointStamped::ConstPtr& msg) {
@@ -1387,6 +1411,26 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
         for (int i = 0; i < scores.size(); i++)
             sample.candidates[i].model_score = sample.candidates[i].feasible && sample.candidates[i].shown
                                                ? scores(i) : std::numeric_limits<float>::quiet_NaN();
+
+        // DAgger: also record the operator's cursor while the model drives, so the
+        // operator's gap choice can be labelled offline (same fields as manual mode).
+        // Logging only: filled after the model has chosen, so it cannot affect control.
+        fillSampleCursor(sample, isCursorUsable());
+        if (hasCursorPos_)
+        {
+            const geometry_msgs::Point & rbtPos = rbtPoseInOdomFrame_.pose.position;
+            const float cursorBearing = std::atan2(cursorPosOdomFrame_.point.y - rbtPos.y,
+                                                   cursorPosOdomFrame_.point.x - rbtPos.x);
+            for (manual_gap_msgs::ManualGapCandidate & cMsg : sample.candidates)
+            {
+                if (!cMsg.feasible)
+                    continue;
+                const geometry_msgs::Point & t = cMsg.terminal_pose.position;
+                cMsg.cursor_dist = std::hypot(t.x - cursorPosOdomFrame_.point.x, t.y - cursorPosOdomFrame_.point.y);
+                const float terminalBearing = std::atan2(t.y - rbtPos.y, t.x - rbtPos.x);
+                cMsg.cursor_bearing_diff = normalize_theta(cursorBearing - terminalBearing);
+            }
+        }
 
         if (selectedIdx < 0)
         {
@@ -2813,8 +2857,29 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
                 publishManualCandidateMarkers(selectedIdx);
             }
         }
+        else if (hgDaggerMode_ && hgTakeover())
+        {
+            // HG-DAgger, operator in control: exactly manual mode's selection,
+            // continuing from the gap the scorer was following
+            int selectedIdx = selectManualTrajectory(trajFlag, gapTubes, gapTrajs,
+                                                     gapTrajPoseCosts, gapTrajTerminalPoseCosts,
+                                                     sample, chosenTraj);
+            {
+                boost::mutex::scoped_lock lock(manualSelectionMutex_);
+                publishManualCandidateMarkers(selectedIdx);
+                hgOperatorDrove_ = true;
+            }
+        }
         else if (learnedSelectionMode_)
         {
+            if (hgOperatorDrove_)
+            {
+                // HG-DAgger hand-back: clear the operator's candidate numbers
+                boost::mutex::scoped_lock lock(manualSelectionMutex_);
+                currentManualCandidates_.clear();
+                publishManualCandidateMarkers(-1);
+                hgOperatorDrove_ = false;
+            }
             // the learned scorer replaces DynamicGap's pick and trajectory
             // comparison; without a usable choice the robot holds still
             selectLearnedTrajectory(trajFlag, gapTubes, gapTrajs,

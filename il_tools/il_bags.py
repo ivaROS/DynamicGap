@@ -260,6 +260,11 @@ def selection_mismatches(samples, params):
         if s.source == SOURCE_CLICK_TO_MOVE:
             followed = None
             continue
+        if s.source == SOURCE_MODEL:
+            # learned mode (DAgger, HG-DAgger): the scorer's pick is followed, and
+            # an HG-DAgger takeover continues from it
+            followed = selected_identity(s)
+            continue
         if s.source != SOURCE_GAP_CURSOR and not s.cursor_valid:
             continue  # no usable cursor: selection did not run, the followed gap stays
         if followed is not unknown and not s.in_reset_window:
@@ -465,6 +470,21 @@ def check_session(session_dir, namespace=None, samples=None):
     return checks, report
 
 
+def takeovers(samples):
+    """HG-DAgger: (number of takeovers, intervention rate). A takeover is a
+    gap-cursor tick after a model tick in the same episode; the rate is the
+    share of gap-cursor ticks among model and gap-cursor ticks. (0, None)
+    without model ticks."""
+    model = sum(1 for s in samples if s.source == SOURCE_MODEL)
+    if not model:
+        return 0, None
+    cursor = sum(1 for s in samples if s.source == SOURCE_GAP_CURSOR)
+    count = sum(1 for prev, cur in zip(samples, samples[1:])
+                if prev.source == SOURCE_MODEL and cur.source == SOURCE_GAP_CURSOR
+                and prev.episode_id == cur.episode_id)
+    return count, round(cursor / float(cursor + model), 3)
+
+
 def session_report(samples, outcomes):
     """Counts per session, in decisions rather than ticks (plan 1.7)."""
     usable = [s for s in samples if is_usable_label(s)]
@@ -489,6 +509,8 @@ def session_report(samples, outcomes):
         "click_to_move_ticks": sum(1 for s in samples if s.source == SOURCE_CLICK_TO_MOVE),
         "model_ticks": sum(1 for s in samples if s.source == SOURCE_MODEL),
         "hold_still_ticks": sum(1 for s in samples if s.hold_still),
+        "takeovers": takeovers(samples)[0],
+        "intervention_rate": takeovers(samples)[1],
         "episodes": len(outcomes),
         "results": results,
         "collision_episodes": sum(1 for o in outcomes.values() if o["collision"]),

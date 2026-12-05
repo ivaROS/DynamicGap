@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Why contacts happened in il_eval_model runs: for each contact (a run of
+STATUS_COLLIDING ticks, as il_eval counts them), the robot's motion just before it.
+
+  stopped   robot speed < --still m/s over the last --window s (holding still, no gap)
+  toward    moving, and closing in on the nearest pedestrian faster than --still m/s
+  away      moving, but not toward the nearest pedestrian (the pedestrian walked into it)
+
+"no gap" counts the contacts with a tick without a selected gap (or holding still)
+in the last --no-gap-window s. Only valid episodes (no planner stall), as in il_eval.
+
+Usage: il_contact_breakdown EVAL_DIR [EVAL_DIR ...] [--episodes 0-6] [--csv OUT]
+EVAL_DIR: an il_eval_model --out folder (one subfolder per model with run.yaml).
+"""
+
+import argparse
+import csv
+import math
+import os
+import sys
+
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import il_bags  # noqa: E402
+import il_eval  # noqa: E402
+
+
+def episodes_arg(text):
+    out = set()
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
+def classify(live, peds, still, window, no_gap_window):
+    """[(kind, no_gap)] per contact of one episode's ticks (in order)."""
+    out, previous, j = [], False, 0
+    stamps = [il_bags.stamp(s.header.stamp) for s in live]
+    for k, s in enumerate(live):
+        colliding = s.status == il_bags.STATUS_COLLIDING
+        if colliding and not previous:
+            t = stamps[k]
+            back = next((i for i in range(k, -1, -1) if stamps[i] <= t - window), 0)
+            p, q = live[back].robot_pose_odom.position, s.robot_pose_odom.position
+            dt = max(t - stamps[back], 1e-3)
+            vx, vy = (q.x - p.x) / dt, (q.y - p.y) / dt
+            while j + 1 < len(peds) and peds[j + 1][0] <= t:
+                j += 1
+            closing = 0.0
+            if peds and peds[j][1]:
+                x, y = min(peds[j][1], key=lambda a: math.hypot(a[0] - q.x, a[1] - q.y))
+                d = math.hypot(x - q.x, y - q.y)
+                if d > 1e-6:
+                    closing = (vx * (x - q.x) + vy * (y - q.y)) / d
+            kind = "stopped" if math.hypot(vx, vy) < still else "toward" if closing > still else "away"
+            no_gap = any((s2.selected_idx < 0 or s2.hold_still) for s2, t2 in zip(live[:k + 1], stamps[:k + 1])
+                         if t2 >= t - no_gap_window)
+            out.append((kind, no_gap))
+        previous = colliding
+    return out
+
+
+def run_breakdown(session_dir, episodes, still, window, no_gap_window):
+    samples = il_bags.load_samples(session_dir, None)
+    params = il_bags.load_params(session_dir)
+    events = il_bags.load_episode_events(session_dir)
+    outcomes = il_bags.episode_outcomes(samples, params, events)
+    spans = il_bags.episode_spans(events)
+    peds = il_eval._pedestrians(session_dir)
+    counts = {"episodes": 0, "contacts": 0, "stopped": 0, "toward": 0, "away": 0, "no_gap": 0}
+    for episode in sorted(outcomes):
+        if episodes is not None and episode not in episodes:
+            continue
+        live = [s for s in samples if s.episode_id == episode and not s.in_reset_window]
+        stamps = [il_bags.stamp(s.header.stamp) for s in live]
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        span = spans.get(episode)
+        if span and span[1] is not None and stamps:
+            gaps.append(span[1] - stamps[-1])
+        if max(gaps, default=0.0) > il_eval.STALL_S:
+            continue  # not valid, as in il_eval
+        counts["episodes"] += 1
+        for kind, no_gap in classify(live, peds, still, window, no_gap_window):
+            counts["contacts"] += 1
+            counts[kind] += 1
+            counts["no_gap"] += no_gap
+    return counts
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("evals", nargs="+")
+    ap.add_argument("--episodes", type=episodes_arg, default=None, help="episode ids, e.g. 0-6 (default: all)")
+    ap.add_argument("--still", type=float, default=0.05, help="m/s below which the robot counts as stopped")
+    ap.add_argument("--window", type=float, default=0.3, help="s of motion before the contact")
+    ap.add_argument("--no-gap-window", type=float, default=1.0, help="s before the contact checked for no gap")
+    ap.add_argument("--csv", default=None)
+    a = ap.parse_args()
+    rows = []
+    for ev in a.evals:
+        ev = os.path.expanduser(ev)
+        for model in sorted(os.listdir(ev)):
+            run = os.path.join(ev, model, "run.yaml")
+            if not os.path.exists(run):
+                continue
+            session = (yaml.safe_load(open(run)) or {}).get("session")
+            if not session or not os.path.isdir(session):
+                print("{}/{}: no session".format(os.path.basename(ev), model), file=sys.stderr)
+                continue
+            c = run_breakdown(session, a.episodes, a.still, a.window, a.no_gap_window)
+            row = dict(eval=os.path.basename(ev), model=model, **c)
+            rows.append(row)
+            n = max(c["contacts"], 1)
+            print("{:34s} {:7s} eps {:2d}  contacts {:3d}  stopped {:3d} ({:3.0%})  away {:3d} ({:3.0%})  "
+                  "toward {:3d} ({:3.0%})  no gap <1s {:3d} ({:3.0%})".format(
+                      row["eval"], model, c["episodes"], c["contacts"], c["stopped"], c["stopped"] / n,
+                      c["away"], c["away"] / n, c["toward"], c["toward"] / n, c["no_gap"], c["no_gap"] / n),
+                  flush=True)
+    if a.csv and rows:
+        with open(a.csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()

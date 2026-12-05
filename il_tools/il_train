@@ -29,7 +29,8 @@ def main():
                         help="input groups, of: " + ", ".join(il_model.INPUT_GROUPS))
     for k in ("hidden", "epochs", "batch", "patience", "seed"):
         parser.add_argument("--" + k, type=int, default=d[k])
-    for k in ("dropout", "lr", "weight_decay", "switch_weight", "disagree_weight", "terminal_weight_init"):
+    for k in ("dropout", "lr", "weight_decay", "switch_weight", "disagree_weight", "terminal_weight_init",
+              "takeover_weight", "pair_weight"):
         parser.add_argument("--" + k.replace("_", "-"), type=float, default=d[k])
     parser.add_argument("--terminal-weight-min", type=float, default=None,
                         help="floor on the terminal-cost weight, kept through training (default: none)")
@@ -47,7 +48,8 @@ def main():
            "attention": not args.no_attention, "scene": not args.no_scene, "groups": groups}
     cfg.update({k: getattr(args, k) for k in ("hidden", "epochs", "batch", "patience", "seed", "dropout", "lr",
                                               "weight_decay", "switch_weight", "disagree_weight",
-                                              "terminal_weight_init", "terminal_weight_min")})
+                                              "terminal_weight_init", "terminal_weight_min",
+                                              "takeover_weight", "pair_weight")})
     model, _ = il_train.train(args.data, cfg, args.out, log_every=args.log_every)
     if args.onnx:
         il_train.export_onnx(model, os.path.join(args.out, "model.onnx"))
