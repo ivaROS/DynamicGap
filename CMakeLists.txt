@@ -112,6 +112,7 @@ if(CATKIN_ENABLE_TESTING)
     test/test_planner_manual_mode.cpp
     test/test_manual_selection.cpp
     test/test_learned_gap_scorer.cpp
+    test/test_pedestrian_visibility.cpp
   )
   if(TARGET ${PROJECT_NAME}_test)
     target_link_libraries(${PROJECT_NAME}_test ${PROJECT_NAME} ${catkin_LIBRARIES})
