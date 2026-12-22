@@ -713,14 +713,17 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
         
         }
 
+        boost::shared_ptr<sensor_msgs::LaserScan const> latestScan;
         {
             // read by the gap estimators in laserScanCB
             boost::mutex::scoped_lock gapset(gapMutex_);
             currentTrueAgentPoses_ = currentTrueAgentPoses;
             currentTrueAgentVels_ = currentTrueAgentVels;
+            latestScan = scan_; // laserScanCB replaces scan_ under the same lock
         }
 
-        agentVisualizer_->drawPedestrianHistories(currentTrueAgentPoses, currentTrueAgentVels, cfg_.robot_frame_id);
+        // display only: with /viz_visible_peds_only, pedestrians the scan does not see are not drawn
+        agentVisualizer_->drawPedestrianHistories(currentTrueAgentPoses, currentTrueAgentVels, cfg_.robot_frame_id, latestScan);
     }
 
     void Planner::scenarioResetCB(const std_msgs::Int16::ConstPtr& msg)

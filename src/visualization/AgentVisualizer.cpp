@@ -1,4 +1,5 @@
 #include <dynamic_gap/visualization/AgentVisualizer.h>
+#include <dynamic_gap/utils/PedestrianVisibility.h>
 
 namespace dynamic_gap
 {   
@@ -20,15 +21,33 @@ AgentVisualizer::AgentVisualizer(ros::NodeHandle& nh, const DynamicGapConfig& cf
     egoRobotColor.g = 0.0f;
     egoRobotColor.b = 0.0f;
     egoRobotColor.a = 1.0f;
+
+    // display only: the planner and the recorded data always use every pedestrian
+    ros::param::param<bool>("/viz_visible_peds_only", visiblePedsOnly_, false);
+    if (visiblePedsOnly_)
+        ROS_INFO_STREAM("AgentVisualizer: drawing only pedestrians the laser scan sees (/viz_visible_peds_only)");
 }
 
 void AgentVisualizer::drawPedestrianHistories(const std::map<std::string, geometry_msgs::Pose> & currentTrueAgentPoses,
                                             const std::map<std::string, geometry_msgs::Vector3Stamped> & currentTrueAgentVels,
-                                            const std::string & robot_frame)
+                                            const std::string & robot_frame,
+                                            const boost::shared_ptr<sensor_msgs::LaserScan const> & scan)
 {
     // ROS_INFO_STREAM_NAMED("AgentVisualizer", "[drawPedestrianHistories]");
 
     visualization_msgs::MarkerArray pedHistoryMarkerArray;
+
+    const bool filterVisible = visiblePedsOnly_ && scan;
+    if (filterVisible)
+    {
+        // the set of drawn pedestrians changes from message to message: clear the old markers
+        // first, or a pedestrian that became hidden would keep its disc on screen
+        visualization_msgs::Marker clearMarker;
+        clearMarker.header.frame_id = robot_frame;
+        clearMarker.ns = "pedestrian_histories";
+        clearMarker.action = visualization_msgs::Marker::DELETEALL;
+        pedHistoryMarkerArray.markers.push_back(clearMarker);
+    }
 
     int counter = 0;
     int numHistories = 5;
@@ -36,6 +55,9 @@ void AgentVisualizer::drawPedestrianHistories(const std::map<std::string, geomet
     {
         const std::string & agentID = agent.first;
         const geometry_msgs::Pose & agentPose = agent.second;
+
+        if (filterVisible && !isPedestrianVisible(agentPose.position.x, agentPose.position.y, *scan))
+            continue;
 
         // ROS_INFO_STREAM_NAMED("AgentVisualizer", "Agent ID: " << agentID);  
         // ROS_INFO_STREAM_NAMED("AgentVisualizer", "Agent Pose: " << agentPose.position.x << ", " << agentPose.position.y << ", " << agentPose.position.z);
