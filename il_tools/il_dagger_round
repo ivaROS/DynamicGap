@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Run one DAgger or HG-DAgger round: collect with the previous round's model
+driving, then check, upload, build, train and evaluate. Every step logs to
+~/il_data/logs.
+
+Usage: il_dagger_round CONFIG {collect,train,eval} N [--dry-run]
+  collect  the round N-1 model drives (round 1: base_model). mode dagger: the operator
+           labels with the cursor throughout. mode hg: the operator takes over by
+           switching the gap selection tool on, and hands back by switching it off
+  train    check round N, move stray launch folders to ~/il_data/_to_delete, upload,
+           build (base sessions + rounds 1..N; mode dagger: --dagger, mode hg: takeover
+           ticks only) and train
+  eval     evaluate the round N model on eval_suite
+
+CONFIG is a YAML file (see dagger_configs/). Path templates take {n}, the round.
+Nothing is deleted; build and train refuse to write over an existing output.
+"""
+
+import argparse
+import datetime
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+import yaml
+
+DEFAULTS = {
+    "operator": os.environ.get("IL_OPERATOR", ""),
+    "build_args": ["--keep-collision-episodes"],
+    "train_args": ["--seed", "0"],
+    "drive": None,
+    "mode": "dagger",
+}
+
+
+def path(p, n=None):
+    p = p.format(n=n) if n is not None else p
+    return os.path.expanduser(p)
+
+
+def model_dir(name_or_path):
+    if "/" in name_or_path or name_or_path.startswith("~"):
+        return path(name_or_path)
+    return path("~/il_data/models/" + name_or_path)
+
+
+def load_config(fname):
+    cfg = dict(DEFAULTS)
+    cfg.update(yaml.safe_load(open(fname)))
+    name = cfg["name"]
+    cfg.setdefault("data", "~/il_data/dagger_%s_r{n}" % name)
+    cfg.setdefault("dataset", "~/il_data/datasets/dagger_%s_r{n}" % name)
+    cfg.setdefault("model", "~/il_data/models/dagger_%s_r{n}_seed0" % name)
+    cfg.setdefault("eval", "~/il_data/evals/dagger_%s_r{n}" % name)
+    for k in ("base_model", "base_sessions", "suite", "eval_suite"):
+        if k not in cfg:
+            sys.exit("config is missing " + k)
+    if cfg["mode"] not in ("dagger", "hg"):
+        sys.exit("mode must be dagger or hg")
+    return cfg
+
+
+class Log:
+    def __init__(self, fname, dry):
+        self.dry = dry
+        self.f = None if dry else open(fname, "a")
+        self.say("== %s %s" % (datetime.datetime.now().isoformat(timespec="seconds"), fname))
+
+    def say(self, line):
+        print(line, flush=True)
+        if self.f:
+            self.f.write(line + "\n")
+            self.f.flush()
+
+    def run(self, cmd):
+        self.say("$ " + " ".join(cmd))
+        if self.dry:
+            return
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            self.say(line.rstrip("\n"))
+        if p.wait() != 0:
+            self.say("failed (exit %d)" % p.returncode)
+            sys.exit(p.returncode)
+
+
+def sessions(cfg, n):
+    return sorted(glob.glob(os.path.join(path(cfg["data"], n), "il_gap_selection", "dgap_*")))
+
+
+def check_session(log, d):
+    import math
+    import rosbag
+    counts, live, filled = {}, 0, 0
+    for b in glob.glob(d + "/*.bag"):
+        for _, m, _ in rosbag.Bag(b).read_messages(topics=["/rto/manual_gap_sample"]):
+            counts[m.source] = counts.get(m.source, 0) + 1
+            if m.source == 3:
+                live += m.cursor_live
+                filled += any(c.feasible and not math.isnan(c.cursor_dist) for c in m.candidates)
+    with open(os.path.join(d, "episodes.csv")) as f:
+        episodes = sum(1 for line in f if line.startswith("reset"))
+    model, cursor = counts.get(3, 0), counts.get(1, 0)
+    rate = cursor / float(cursor + model) if cursor + model else 0.0
+    log.say("%s: sources %s, model ticks with cursor_live %d, with cursor_dist %d, "
+            "operator share %.3f, episodes %d"
+            % (os.path.basename(d), counts, live, filled, rate, episodes))
+
+
+def collect(cfg, n, dry):
+    prev = cfg["base_model"] if n == 1 else path(cfg["model"], n - 1)
+    # man_gap and learned_gap_scorer both on: HG-DAgger (Planner.cpp)
+    man_gap = "true" if cfg["mode"] == "hg" else "false"
+    cmd = ["roslaunch", "arena_bringup", "start_trials.launch", "man_gap:=" + man_gap,
+           "learned_gap_scorer:=true",
+           "learned_gap_scorer_path:=" + os.path.join(model_dir(prev), "gap_scorer.json"),
+           "tm_modules:=benchmark", "benchmark_suite:=" + cfg["suite"], "record_il:=true",
+           "il_data_root:=" + path(cfg["data"], n), "il_operator:=" + cfg["operator"]]
+    print("%s round %d, %s drives\n$ %s" % (cfg["mode"], n, prev, " ".join(cmd)), flush=True)
+    if dry:
+        return
+    try:
+        subprocess.call(cmd)
+    except KeyboardInterrupt:
+        pass  # Ctrl+C stops the launch; the wait below still runs
+    # start_trials relaunches itself once as a separate process, so the launch
+    # above can return while the session is still being recorded: wait until no
+    # process with this round's il_data_root is left
+    tag = "il_data_root:=" + path(cfg["data"], n)
+    waited = False
+    while subprocess.call(["pgrep", "-f", tag], stdout=subprocess.DEVNULL) == 0:
+        if not waited:
+            print("waiting for the relaunched sim to finish (Ctrl+C in this terminal stops it)...", flush=True)
+            waited = True
+        try:
+            time.sleep(2)
+        except KeyboardInterrupt:
+            subprocess.call(["pkill", "-INT", "-f", tag])
+    print("collection of round %d finished" % n, flush=True)
+
+
+def train(cfg, n, dry, log):
+    root = os.path.join(path(cfg["data"], n), "il_gap_selection")
+    if not os.path.isdir(root):
+        sys.exit("no folder " + root)
+    stray = [d for d in glob.glob(root + "/2026-*") if os.path.isdir(d)]
+    if stray:
+        dest = path("~/il_data/_to_delete/" + os.path.basename(path(cfg["data"], n)))
+        for d in stray:
+            log.say("move %s -> %s" % (d, dest))
+            if not dry:
+                os.makedirs(dest, exist_ok=True)
+                os.rename(d, os.path.join(dest, os.path.basename(d)))
+    if not dry:
+        for d in sessions(cfg, n):
+            check_session(log, d)
+    if cfg["drive"]:
+        log.run(["rclone", "copy", root, "ildrive:%s/round%d/il_gap_selection" % (cfg["drive"], n)])
+    sess = [path(s) for s in cfg["base_sessions"]]
+    for i in range(1, n + 1):
+        sess += sessions(cfg, i)
+    dagger = ["--dagger"] if cfg["mode"] == "dagger" else []
+    log.run(["il_build_dataset"] + dagger + cfg["build_args"]
+            + ["--out", path(cfg["dataset"], n)] + sess)
+    log.run(["il_train", "--data", path(cfg["dataset"], n), "--out", path(cfg["model"], n)]
+            + cfg["train_args"])
+    if not dry:
+        r = json.load(open(os.path.join(path(cfg["model"], n), "result.json")))
+        log.say("top1 " + str({s: (r[s]["n"], round(r[s]["top1"], 3)) for s in ("train", "val", "test")}))
+
+
+def evaluate(cfg, n, dry, log):
+    log.run(["il_eval_model", "--model", "r%d=%s" % (n, path(cfg["model"], n)),
+             "--suite", cfg["eval_suite"], "--out", path(cfg["eval"], n)])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("config")
+    ap.add_argument("step", choices=["collect", "train", "eval"])
+    ap.add_argument("n", type=int, help="round, from 1")
+    ap.add_argument("--dry-run", action="store_true", help="print the commands, run nothing")
+    a = ap.parse_args()
+    cfg = load_config(a.config)
+    if a.step == "collect":
+        return collect(cfg, a.n, a.dry_run)
+    logdir = path("~/il_data/logs")
+    if not a.dry_run:
+        os.makedirs(logdir, exist_ok=True)
+    log = Log(os.path.join(logdir, "dagger_%s_r%d_%s.log" % (cfg["name"], a.n, a.step)), a.dry_run)
+    (train if a.step == "train" else evaluate)(cfg, a.n, a.dry_run, log)
+
+
+if __name__ == "__main__":
+    main()

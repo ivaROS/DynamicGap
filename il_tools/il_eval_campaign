@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Run a long-eval campaign: several models x several held-out stages, one il_eval_repeat each.
+
+Jobs run one after another (two sims on one machine break the task generator). Each job is an
+il_eval_repeat run, which already chunks, resumes and cuts collision clips, so a stopped campaign
+picks up where it left off when started again. Split a campaign across machines with --shard.
+
+Usage: il_eval_campaign PLAN.yaml [--shard K/N] [--dry-run] [--compare-only]
+  PLAN       YAML with name, models (name: path), stages, episodes, chunk, from_suite, out_root;
+             a stage can be {name: STAGE, chunk: N, episodes: N, min_valid: N} to override those for it;
+             min_valid: keep adding chunks (up to max_extra_chunks, default 10) until this many valid episodes
+  --shard    run only stages i with i % N == K-1 (e.g. 1/2 on one PC, 2/2 on the other);
+             both models of a stage always run on the same machine
+  --dry-run  print the jobs and exit
+  --compare-only  skip running; just write the comparison tables (il_eval_compare)
+Logs: OUT_ROOT/campaign_NAME/campaign.log and status.csv (one row per finished job).
+"""
+import argparse, csv, datetime, glob, os, subprocess, sys, time
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(plan_path):
+    p = yaml.safe_load(open(plan_path))
+    p.setdefault("episodes", 150)
+    p.setdefault("chunk", 30)
+    p.setdefault("from_suite", "il_eval_heldout_v2.yaml")
+    p.setdefault("out_root", "~/il_data/evals")
+    p.setdefault("port", 11312)
+    p["out_root"] = os.path.expanduser(p["out_root"])
+    for k in ("name", "models", "stages"):
+        if k not in p:
+            sys.exit("plan is missing '{}'".format(k))
+    return p
+
+
+def stage_list(p):
+    """stages: a name, or {name: ..., chunk: ...} to override the chunk size for that stage"""
+    return [s if isinstance(s, dict) else {"name": s} for s in p["stages"]]
+
+
+def jobs(p):
+    # stage-major, in plan order: earlier stages finish (both models) before later ones start
+    return [(s, m, os.path.expanduser(path)) for s in stage_list(p) for m, path in p["models"].items()]
+
+
+def valid_episodes(out, model):
+    """valid, non-ABORTED episodes so far, as il_eval_repeat's totals count them"""
+    n = 0
+    for f in glob.glob(os.path.join(out, "chunk*", model, "metrics.csv")):
+        n += sum(r["valid"] == "True" and r["result"] != "ABORTED" for r in csv.DictReader(open(f)))
+    return n
+
+
+def out_dir(p, stage, model):
+    return os.path.join(p["out_root"], "repeat_{}_{}".format(stage.replace("il_eval_", ""), model))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("plan")
+    ap.add_argument("--shard", default="1/1")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--compare-only", action="store_true")
+    a = ap.parse_args()
+    p = load(a.plan)
+    k, n = (int(x) for x in a.shard.split("/"))
+    camp = os.path.join(p["out_root"], "campaign_" + p["name"])
+    os.makedirs(camp, exist_ok=True)
+    log = open(os.path.join(camp, "campaign.log"), "a")
+
+    def say(msg):
+        line = "{} {}".format(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+        print(line, flush=True)
+        log.write(line + "\n")
+        log.flush()
+
+    # shard by stage, so each machine runs both models on its stages: model comparisons
+    # never mix machines (CPU speed can change how the planner behaves)
+    names = [s["name"] for s in stage_list(p)]
+    mine = [j for j in jobs(p) if names.index(j[0]["name"]) % n == k - 1]
+    if not a.compare_only:
+        for m, path in p["models"].items():
+            if not a.dry_run and not os.path.exists(os.path.expanduser(path)):
+                sys.exit("model {} not found: {}".format(m, path))
+        say("campaign {} shard {}/{}: {} jobs".format(p["name"], k, n, len(mine)))
+        for i, (st, model, path) in enumerate(mine, 1):
+            stage = st["name"]
+            out = out_dir(p, stage, model)
+            cmd = [os.path.join(HERE, "il_eval_repeat"), model, path, "--stage", stage,
+                   "--from-suite", p["from_suite"], "--episodes", str(st.get("episodes", p["episodes"])),
+                   "--chunk", str(st.get("chunk", p["chunk"])), "--port", str(p["port"]), "--out", out]
+            say("[{}/{}] {} on {} -> {}".format(i, len(mine), model, stage, out))
+            if a.dry_run:
+                say("  " + " ".join(cmd))
+                continue
+            t0 = time.time()
+            rc = subprocess.call(cmd)
+            # crashes cut chunks short: add chunks until min_valid valid episodes (finished chunks are kept)
+            target = st.get("min_valid", p.get("min_valid"))
+            episodes, chunk = int(cmd[cmd.index("--episodes") + 1]), int(cmd[cmd.index("--chunk") + 1])
+            extra = 0
+            while target and valid_episodes(out, model) < target and extra < p.get("max_extra_chunks", 10):
+                extra += 1
+                cmd[cmd.index("--episodes") + 1] = str(episodes + extra * chunk)
+                say("  {} valid < {}: top-up chunk {} ({} episodes requested)".format(
+                    valid_episodes(out, model), target, extra, episodes + extra * chunk))
+                rc = subprocess.call(cmd)
+            say("  exit {} after {:.1f} h, {} valid episodes".format(rc, (time.time() - t0) / 3600, valid_episodes(out, model)))
+            with open(os.path.join(camp, "status.csv"), "a") as f:
+                csv.writer(f).writerow([datetime.datetime.now().isoformat(timespec="seconds"),
+                                        stage, model, rc, round((time.time() - t0) / 3600, 2), out])
+        if a.dry_run:
+            return
+    cmd = [os.path.join(HERE, "il_eval_compare"), a.plan, "--out", camp]
+    say("comparison: " + " ".join(cmd))
+    subprocess.call(cmd)
+
+
+if __name__ == "__main__":
+    main()

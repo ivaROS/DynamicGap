@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Compare the models of a campaign, per stage and pooled, from il_eval_repeat's chunk metrics.
+
+Usage: il_eval_compare PLAN.yaml [--out DIR] [--reference MODEL]
+Writes DIR/comparison.csv (one row per stage x model) and DIR/comparison.md (tables + tests).
+Episodes: valid and not ABORTED (cut off by a chunk's time limit), as in il_eval_repeat's totals.
+Tests (each other model vs the reference, two-sided; needs scipy, else p-values are left out):
+  contacts/episode, time to goal, closest approach: Mann-Whitney U
+  success, any contact: Fisher exact
+  contacts per minute driven: exact conditional binomial (Poisson rates)
+"""
+import argparse, csv, glob, os, statistics as st, sys
+import yaml
+
+try:
+    from scipy import stats
+except ImportError:
+    stats = None
+
+
+def episodes(out, model):
+    rows = []
+    for f in sorted(glob.glob(os.path.join(out, "chunk*", model, "metrics.csv"))):
+        rows += [r for r in csv.DictReader(open(f)) if r["valid"] == "True" and r["result"] != "ABORTED"]
+    return rows
+
+
+def summary(rows):
+    if not rows:
+        return None
+    n = len(rows)
+    ok = [r for r in rows if r["result"] == "GOAL_REACHED"]
+    c = [int(r["contacts"]) for r in rows]
+    dur = sum(float(r["duration_s"]) for r in rows)
+    return {
+        "episodes": n,
+        "success": round(len(ok) / n, 3),
+        "timeouts": sum(r["result"] == "TIMEOUT" for r in rows),
+        "contacts_per_ep": round(sum(c) / n, 2),
+        "any_contact": round(sum(x > 0 for x in c) / n, 3),
+        "time_to_goal_s": round(st.mean(float(r["time_to_goal_s"]) for r in ok), 1) if ok else None,
+        "path_m": round(st.mean(float(r["path_length_m"]) for r in ok), 1) if ok else None,
+        "closest_median_m": round(st.median(float(r["min_ped_dist_m"]) for r in rows), 3),
+        "contacts_per_min": round(sum(c) / dur * 60, 2) if dur else None,
+        "gap_switches_per_s": round(sum(int(r["gap_switches"]) for r in rows) / dur, 2) if dur else None,
+    }
+
+
+def tests(ref, oth):
+    if stats is None or not ref or not oth:
+        return {}
+    f = lambda rows, k: [float(r[k]) for r in rows]
+    ok = lambda rows: [r for r in rows if r["result"] == "GOAL_REACHED"]
+    s = lambda rows: sum(r["result"] == "GOAL_REACHED" for r in rows)
+    a = lambda rows: sum(int(r["contacts"]) > 0 for r in rows)
+    out = {
+        "p_contacts": stats.mannwhitneyu(f(ref, "contacts"), f(oth, "contacts")).pvalue,
+        "p_closest": stats.mannwhitneyu(f(ref, "min_ped_dist_m"), f(oth, "min_ped_dist_m")).pvalue,
+        "p_success": stats.fisher_exact([[s(ref), len(ref) - s(ref)], [s(oth), len(oth) - s(oth)]])[1],
+        "p_any_contact": stats.fisher_exact([[a(ref), len(ref) - a(ref)], [a(oth), len(oth) - a(oth)]])[1],
+    }
+    if ok(ref) and ok(oth):
+        out["p_time"] = stats.mannwhitneyu(f(ok(ref), "time_to_goal_s"), f(ok(oth), "time_to_goal_s")).pvalue
+    cr, co = sum(f(ref, "contacts")), sum(f(oth, "contacts"))
+    tr, to = sum(f(ref, "duration_s")), sum(f(oth, "duration_s"))
+    if cr + co:
+        out["p_contacts_per_min"] = stats.binomtest(int(co), int(cr + co), to / (tr + to)).pvalue
+    return {k: float("{:.2g}".format(v)) for k, v in out.items()}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("plan")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--reference", default=None, help="model the others are tested against (default: first in plan)")
+    a = ap.parse_args()
+    p = yaml.safe_load(open(a.plan))
+    root = os.path.expanduser(p.get("out_root", "~/il_data/evals"))
+    out = a.out or os.path.join(root, "campaign_" + p["name"])
+    os.makedirs(out, exist_ok=True)
+    models = list(p["models"])
+    ref = a.reference or models[0]
+    p["stages"] = [s["name"] if isinstance(s, dict) else s for s in p["stages"]]
+    data = {}
+    for stage in p["stages"]:
+        for m in models:
+            d = os.path.join(root, "repeat_{}_{}".format(stage.replace("il_eval_", ""), m))
+            data[stage, m] = episodes(d, m)
+    for m in models:
+        data["ALL", m] = sum((data[s, m] for s in p["stages"]), [])
+    rows, md = [], ["# Campaign {}\n".format(p["name"]),
+                    "Reference model for tests: `{}`. Scipy: {}.\n".format(ref, "yes" if stats else "missing, no p-values")]
+    for stage in list(p["stages"]) + ["ALL"]:
+        md.append("\n## {}\n".format("All stages pooled" if stage == "ALL" else stage))
+        table = []
+        for m in models:
+            sm = summary(data[stage, m])
+            if sm is None:
+                md.append("- `{}`: no finished episodes yet\n".format(m))
+                continue
+            t = tests(data[stage, ref], data[stage, m]) if m != ref else {}
+            row = dict(stage=stage, model=m, **sm, **t)
+            rows.append(row)
+            table.append(row)
+        if table:
+            keys = [k for k in table[0] if k not in ("stage",)]
+            extra = sorted({k for r in table for k in r if k.startswith("p_")})
+            keys = [k for k in keys if not k.startswith("p_")] + extra
+            md.append("| " + " | ".join(keys) + " |\n|" + "---|" * len(keys) + "\n")
+            for r in table:
+                md.append("| " + " | ".join("" if r.get(k) is None else str(r.get(k)) for k in keys) + " |\n")
+    fields = sorted({k for r in rows for k in r}, key=lambda k: (k.startswith("p_"), list(rows[0]).index(k) if k in rows[0] else 99))
+    with open(os.path.join(out, "comparison.csv"), "w") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    open(os.path.join(out, "comparison.md"), "w").write("".join(md))
+    print("".join(md))
+    print("wrote", os.path.join(out, "comparison.csv"), "and comparison.md")
+
+
+if __name__ == "__main__":
+    main()

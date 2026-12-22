@@ -29,6 +29,9 @@ DEFAULTS = {
     "hidden": 64, "dropout": 0.1,
     "epochs": 300, "batch": 128, "lr": 1e-3, "weight_decay": 1e-4, "patience": 50,
     "switch_weight": 1.0, "disagree_weight": 1.0,
+    # HG-DAgger: extra weight on takeover ticks, and the weight of the pairwise loss
+    # "operator's gap over the model's" at the start of takeovers (both off by default)
+    "takeover_weight": 0.0, "pair_weight": 0.0,
     # weight on DynamicGap's terminal cost (Q_f * distance to the local waypoint):
     # starting value, and a floor kept through training (the pull toward the waypoint)
     "terminal_weight_init": 1.0, "terminal_weight_min": None,
@@ -152,7 +155,11 @@ def train(data_dir, cfg=None, out_dir=None, log=sys.stdout, log_every=1, data=No
         print("note: no scene edges in this dataset (recorded before schema 4), training without the scene",
               file=log)
         cfg["scene"] = False
-    weights = il_model.decision_weights(tr, cfg["switch_weight"], cfg["disagree_weight"])
+    weights = il_model.decision_weights(tr, cfg["switch_weight"], cfg["disagree_weight"], cfg["takeover_weight"])
+    if cfg["takeover_weight"] or cfg["pair_weight"]:
+        print("takeover examples {}, paired with the model's gap {}".format(
+            sum(1 for ex in tr if ex.get("takeover")), sum(1 for it in items["train"] if it["rejected"] >= 0)),
+            file=log)
     model = build_model(cfg, il_model.normalizer(items["train"]))
     if cfg["residual"]:
         with torch.no_grad():
@@ -178,7 +185,7 @@ def train(data_dir, cfg=None, out_dir=None, log=sys.stdout, log_every=1, data=No
             idx = order[start:start + cfg["batch"]]
             batch = il_model.collate([items["train"][i] for i in idx], [weights[i] for i in idx])
             opt.zero_grad()
-            loss = il_model.loss(model, batch)
+            loss = il_model.loss(model, batch, cfg["pair_weight"])
             loss.backward()
             opt.step()
             if model.residual and cfg["terminal_weight_min"] is not None:

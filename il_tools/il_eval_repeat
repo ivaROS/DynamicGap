@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Evaluate one model on one scenario many times (e.g. 300 episodes), in chunks.
+
+A planner crash makes the rest of an il_eval_model run invalid, so the episodes are
+run as chunks (one il_eval_model run each): a crash costs at most the rest of one
+chunk. Chunks already finished are skipped, so a stopped run resumes. Afterwards the
+totals over all valid episodes go to OUT/totals.json and the terminal.
+
+Usage: il_eval_repeat NAME MODEL [--stage il_eval_sg11_50ped] [--episodes 300] [--chunk 30]
+                      [--port 11312] [--out ~/il_data/evals/repeat_<stage>_NAME] [--upload REMOTE]
+  MODEL     il_train run folder (or its gap_scorer.json)
+  --stage   a stage of --from-suite to repeat (its scenario, map and timeout)
+  --port    ROS master port; give two runs different ports to run them in parallel
+  --totals-only  recompute OUT/totals.json from the chunks run so far (no sim)
+  --clips-only   cut the collision clips of the chunks run so far (no sim)
+  --no-clips     do not cut collision clips after each chunk
+Collision clips: for every contact (start of a run of STATUS_COLLIDING ticks) the
+--clip-before s before it to --clip-after s after it, cut from the chunk's screen
+recording into OUT/chunkNN/NAME/collision_clips/epNN_<time>s.mp4. Contacts closer
+together than one clip share the first one's clip.
+  --upload  rclone destination for the small files only (metrics, run.yaml, logs, totals);
+            videos and bags stay local. Nothing is uploaded by default.
+Logs: OUT/repeat.log (this script) and each chunk's launch.log.
+"""
+
+import argparse
+import csv
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+import rospkg
+import yaml
+
+
+def suites_dir():
+    return os.path.join(rospkg.RosPack().get_path("arena_bringup"), "configs", "benchmark", "suites")
+
+
+def chunk_suite(stage, chunk, source):
+    """The suite file with only `stage`, `chunk` episodes; written once, never overwritten."""
+    name = "{}_x{}.yaml".format(stage, chunk)
+    path = os.path.join(suites_dir(), name)
+    if not os.path.exists(path):
+        stages = [dict(s, episodes=chunk) for s in yaml.safe_load(open(os.path.join(suites_dir(), source)))["stages"]
+                  if s["name"] == stage]
+        if len(stages) != 1:
+            sys.exit("stage {} not found once in {}".format(stage, source))
+        with open(path, "w") as f:
+            yaml.safe_dump({"stages": stages}, f, sort_keys=False)
+    return name
+
+
+def totals(out):
+    rows = []
+    for f in sorted(glob.glob(os.path.join(out, "chunk*", "*", "metrics.csv"))):
+        rows += list(csv.DictReader(open(f)))
+    # ABORTED: the chunk's run ended (time limit) during the episode, which says nothing
+    # about the model, so it is left out like an invalid episode
+    aborted = [r for r in rows if r["valid"] == "True" and r["result"] == "ABORTED"]
+    valid = [r for r in rows if r["valid"] == "True" and r["result"] != "ABORTED"]
+    n = len(valid)
+    t = [float(r["time_to_goal_s"]) for r in valid if r["time_to_goal_s"]]
+    out_ = {"episodes_run": len(rows), "valid_episodes": n, "aborted_episodes": len(aborted)}
+    if n:
+        out_.update({
+            "collision_episodes": sum(r["collision"] == "True" for r in valid),
+            "collision_rate": round(sum(r["collision"] == "True" for r in valid) / n, 4),
+            "success_rate": round(sum(r["result"] == "GOAL_REACHED" for r in valid) / n, 4),
+            "timeouts": sum(r["result"] == "TIMEOUT" for r in valid),
+            "contacts_per_episode": round(sum(int(r["contacts"]) for r in valid) / n, 3),
+            "mean_time_to_goal_s": round(sum(t) / len(t), 2) if t else None,
+            "min_ped_dist_m": min(float(r["min_ped_dist_m"]) for r in valid),
+        })
+    return out_
+
+
+def collision_clips(model_dir, before, after):
+    """Cut a clip around every contact of one chunk's run; returns (contacts, clips written)."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import il_bags  # rosbag: only needed here
+    run_path = os.path.join(model_dir, "run.yaml")
+    if not os.path.exists(run_path):
+        return 0, 0
+    run = yaml.safe_load(open(run_path)) or {}
+    screen, session, rec_start = run.get("screen"), run.get("session"), run.get("screen_start_wall")
+    if not (screen and session and rec_start and os.path.exists(screen) and os.path.isdir(session)):
+        return 0, 0
+    out_dir = os.path.join(model_dir, "collision_clips")
+    os.makedirs(out_dir, exist_ok=True)
+    contacts, written, last_clip_end = 0, 0, -1e9
+    previous = {}
+    for s in il_bags.load_samples(session, None):
+        colliding = s.status == il_bags.STATUS_COLLIDING and not s.in_reset_window
+        onset = colliding and not previous.get(s.episode_id, False)
+        previous[s.episode_id] = colliding
+        if not onset:
+            continue
+        contacts += 1
+        t = il_bags.stamp(s.wall_stamp) - rec_start
+        if t - before < last_clip_end:
+            continue  # inside the previous clip already
+        begin = max(t - before, 0.0)
+        last_clip_end = t + after
+        path = os.path.join(out_dir, "ep{:02d}_{:06.1f}s.mp4".format(s.episode_id, t))
+        if os.path.exists(path):
+            continue
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", "{:.2f}".format(begin), "-i", screen,
+                        "-t", "{:.2f}".format(t + after - begin), "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "26", "-pix_fmt", "yuv420p", path], check=False)
+        written += os.path.exists(path)
+    return contacts, written
+
+
+def model_dirs(out):
+    return sorted(os.path.dirname(p) for p in glob.glob(os.path.join(out, "chunk*", "*", "run.yaml")))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("name")
+    ap.add_argument("model")
+    ap.add_argument("--stage", default="il_eval_sg11_50ped")
+    ap.add_argument("--from-suite", default="il_eval_heldout_v2.yaml")
+    ap.add_argument("--episodes", type=int, default=300)
+    ap.add_argument("--chunk", type=int, default=30)
+    ap.add_argument("--port", type=int, default=11312)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--upload", default=None)
+    ap.add_argument("--totals-only", action="store_true", help="only recompute OUT/totals.json from the chunks run")
+    ap.add_argument("--clips-only", action="store_true", help="only cut collision clips of the chunks run")
+    ap.add_argument("--no-clips", action="store_true", help="no collision clips after each chunk")
+    ap.add_argument("--clip-before", type=float, default=5.0, help="seconds of video before a contact")
+    ap.add_argument("--clip-after", type=float, default=1.0, help="seconds of video after a contact")
+    a = ap.parse_args()
+    out = os.path.expanduser(a.out or "~/il_data/evals/repeat_{}_{}".format(a.stage.replace("il_eval_", ""), a.name))
+    os.makedirs(out, exist_ok=True)
+    if a.totals_only:
+        t = totals(out)
+        with open(os.path.join(out, "totals.json"), "w") as f:
+            json.dump(t, f, indent=2)
+        print(json.dumps(t, indent=2))
+        return
+    if a.clips_only:
+        for d in model_dirs(out):
+            c, w = collision_clips(d, a.clip_before, a.clip_after)
+            print("{}: {} contacts, {} new clips".format(os.path.relpath(d, out), c, w), flush=True)
+        return
+    suite = chunk_suite(a.stage, a.chunk, a.from_suite)
+    env = dict(os.environ, ROS_MASTER_URI="http://localhost:{}".format(a.port))
+    env.pop("IL_DRIVE_REMOTE", None)  # no automatic upload (videos stay local)
+    log = open(os.path.join(out, "repeat.log"), "a")
+
+    def say(msg):
+        line = "{} {}".format(time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        print(line, flush=True)
+        log.write(line + "\n")
+        log.flush()
+
+    chunks = -(-a.episodes // a.chunk)
+    say("{}: {} x {} episodes of {} ({}), port {}, model {}".format(
+        a.name, chunks, a.chunk, a.stage, suite, a.port, a.model))
+    for k in range(1, chunks + 1):
+        cdir = os.path.join(out, "chunk{:02d}".format(k))
+        # done before, also as a retry of an interrupted attempt (chunkNN_retry*)
+        if glob.glob(os.path.join(cdir + "*", "*", "metrics.csv")):
+            say("chunk {} done before, skipped".format(k))
+            continue
+        if os.path.exists(cdir) and os.listdir(cdir):
+            # an interrupted chunk: keep it, run this chunk again in a new folder
+            cdir = cdir + "_retry{}".format(int(time.time()))
+        say("chunk {}/{} starting".format(k, chunks))
+        code = subprocess.call(["il_eval_model", "--model", "{}={}".format(a.name, a.model), "--suite", suite,
+                                "--out", cdir], env=env, stdout=log, stderr=subprocess.STDOUT)
+        if not a.no_clips:
+            for d in model_dirs(out):
+                if d.startswith(cdir):
+                    c, w = collision_clips(d, a.clip_before, a.clip_after)
+                    say("chunk {} collision clips: {} contacts, {} clips".format(k, c, w))
+        t = totals(out)
+        say("chunk {}/{} exit {} | so far: {}".format(k, chunks, code, json.dumps(t)))
+    t = totals(out)
+    with open(os.path.join(out, "totals.json"), "w") as f:
+        json.dump(t, f, indent=2)
+    say("TOTALS {}".format(json.dumps(t)))
+    if a.upload:
+        code = subprocess.call(["rclone", "copy", out, a.upload, "--include", "*.csv", "--include", "*.json",
+                                "--include", "*.yaml", "--include", "*.log"])
+        say("upload to {} exit {}".format(a.upload, code))
+
+
+if __name__ == "__main__":
+    main()

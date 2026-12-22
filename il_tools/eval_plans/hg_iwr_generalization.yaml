@@ -1,0 +1,23 @@
+# Does HG-DAgger + IWR's sg11 result hold on other held-out scenarios?
+# Run with: il_eval_campaign this_file [--shard 1/2]   (paths are inside the il-arena container)
+# Jobs run in stage order: the three 50-pedestrian stages (both models) finish before the shelves start.
+name: hg_iwr_generalization
+from_suite: il_eval_heldout_v2.yaml
+episodes: 150          # per model per stage (aborted episodes are dropped afterwards)
+chunk: 30              # a planner crash loses at most the rest of one chunk
+min_valid: 130         # crashes cut chunks short: add chunks until each model has this many valid episodes
+max_extra_chunks: 10   # but give up after this many extra chunks (then compare with what there is)
+port: 11312
+out_root: /root/share/evals   # the share folder: results land on the host disk, not in the container
+models:                        # first model = reference for the tests
+  base_bc: /root/il_data/models/aditya_ewan_r0_retrain_seed2
+  hg_iwr_r14: /root/il_data/models/aditya_ewan_hg_iwr_r14_seed0
+stages:
+  # main: held-out open crowds, 50 pedestrians (sg11 already done)
+  - il_eval_v3_50ped_bottom_left
+  - il_eval_v7_50ped_bottom_right
+  - il_eval_v10_50ped_bottom_right
+  # then: held-out shelves, 35 pedestrians. move_base_flex crashes more here,
+  # so smaller chunks: a crash reruns at most 15 episodes
+  - {name: il_eval_sg5_35ped_shelves, chunk: 15}
+  - {name: il_eval_sg10_35ped_shelves, chunk: 15}
